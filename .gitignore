@@ -1,0 +1,17 @@
+target/
+prefix/
+cache/
+data/
+logs/
+game-dir.txt
+options.ini
+bin/
+fsr4/
+deps/
+shader-replace/
+*.log
+.DS_Store
+bench/
+
+# The user's keyboard/mouse bindings (F10 edits this file).
+/bindings.ini

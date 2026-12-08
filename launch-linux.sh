@@ -1,0 +1,1363 @@
+#!/usr/bin/env bash
+# Clean inherited preloads before spawning external setup commands.
+case "${BASH_SOURCE[0]}" in
+  */*) PRELOAD_HELPER_DIR=${BASH_SOURCE[0]%/*} ;;
+  *) PRELOAD_HELPER_DIR=. ;;
+esac
+source "$PRELOAD_HELPER_DIR/launcher-preload.sh"
+larp_strip_steam_overlay
+unset PRELOAD_HELPER_DIR
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN="$HERE/bin"
+
+usage() {
+  cat <<'EOF' >&2
+Usage:
+  GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
+  ./launch-linux.sh --game-dir "/path/to/GTA6-Xbox-v1.0.2.1"
+  ./launch-linux.sh --rebuild          Build larp.exe from the source first (build.sh), then run that build
+  ./launch-linux.sh --options /path/to/options.ini --check-config
+  ./start.sh probe [help|env|dxgi|wave|copy|copy-queue|fsr|fg|controller] [args...]
+  ./launch-linux.sh --fsr4-fg          Enable FSR 4 frame generation (also FSR4_FG=1; needs amdxcffx64.dll
+                                       in fsr4/ or bin/fsr/). Sets FSR4_UPGRADE=1 and
+                                       DXIL_SPIRV_CONFIG=wmma_rdna3_workaround (FP8 emulated on RDNA3)
+
+options.ini supports launcher settings and Mesa/RADV/ACO/vkd3d/FSR environment
+variables. Values are literal; shell expansion is not performed.
+Priority: command line > environment > options.ini > defaults.
+--check-config prints effective settings without launching Wine or the game.
+
+Alternatively write the game directory into game-dir.txt next to this script.
+
+Optional environment variables:
+  PROTON=/path/to/Proton               Override Proton directory (auto-detected by default)
+  GAMEMODE=1                          Wrap Wine in gamemoderun (0 by default)
+  MANGOHUD=1                          Wrap Wine in mangohud (0 by default)
+  VKD3D_DIR=/path/to/dlls|proton       Project DLL folder, or Proton stock DLLs
+  VKD3D_STRIX_HALO_UMA=1               AMD Strix Halo graphics: use the vkd3d-proton build with the
+                                       UMA patch (vkd3d-proton-strix-halo/) and turn the patch on.
+                                       Experimental: that build has not been run in the game
+  CONSOLE=series-x|series-s            Target console profile (default: series-x)
+  RESOLUTION=auto|3440x1440|...        Override output resolution (LARP_RESOLUTION; auto or even WxH, 4:3..32:9)
+  FOV_SCALE=1.0                        Override camera FOV multiplier 0.5-2.0 (LARP_FOV_SCALE)
+  UPSCALER=off|dlss|fsr                Override upscaler selection (LARP_UPSCALER)
+  FRAME_RATE=30|40|60                  Override options.ini frame_rate cap
+  STREAM_BUDGET=default|<MB>           Override options.ini stream_budget
+  LICENSES=ultimate,vice_city         Named offline add-ons from options.ini licenses (also LARP_LICENSES)
+  OWNED_DURABLES=none|ID1,ID2          Additional raw Xbox Store durable IDs (also LARP_OWNED)
+  INTRO=1                              Play intro instead of -skipToIIS
+  VKD3D_FORCE_WAVE32=1|0               Force Wave32 on AMD RADV (default: 1)
+  VKD3D_CONFIG=...                     Default: dxr11,no_descriptor_heap
+  LARP_NO_NETNS=1                      Disable unshare -rn network namespace isolation
+  LARP_STREAMLINE_DIR=/path/to/files   NVIDIA Streamline's files, which DLSS frame generation needs
+                                       (default: bin/streamline, else the streamline folder beside larp.exe)
+  WAYLAND=1|0                          Use Wine's Wayland driver instead of XWayland (default: 0;
+                                       needed for HDR on a Wayland desktop)
+  HDR=auto|on|off                      HDR output (default: auto, on when the display reports HDR:
+                                       WAYLAND=1 with the compositor's HDR on; on, and auto with
+                                       WAYLAND=1, also set DXVK_HDR=1)
+  HDR_PEAK=1000                        Display peak brightness in nits
+  HDR_PAPER_WHITE=203                  Paper white (game brightness) in nits
+  HDR_UI_WHITE=<paper white>           Interface brightness in nits
+  HDR_TONEMAP=title|psychov            Tonemapper: the title's own (told the peak), or RenoDX PsychoV (experimental)
+  SDL_JOYSTICK_DISABLE_UDEV=1|0        Watch /dev/input so hotplugged pads work inside unshare -rn (default: 1)
+  WINEDEBUG=...                        Wine debug channels (default: fixme-all)
+  LARP_KEEP_STEAM_MESA_CACHE=1         Started from Steam: keep Steam's Mesa shader cache directory and size
+  SONY_PAD=0                           Disable native DualSense/DS4 direct HID (use SDL/XInput)
+  DUALSENSE_RUMBLE=0                   Disable motor rumble (pure 4-ch USB audio haptics)
+  RUMBLE_GAIN=1                        Sony pad motor strength multiplier, 0.5-8 (default: 1)
+  HAPTICS_GAIN_DB=8.0                  USB actuator audio haptics gain in dB (default: 8.0)
+  SPEAKER=0|1                          Keep controller-speaker sounds on the TV, or force them
+                                       to a DualSense before one is seen (default: auto on USB)
+  SPEAKER_GAIN_DB=10.0                 DualSense speaker gain in dB (default: 10.0)
+  SPEAKER_SCANNER=1                    Also play the cop scanner on the DualSense speaker
+  DUALSENSE_ICONS=auto|1|0             PlayStation prompts: auto = dynamic live swap (default),
+                                       1 = always PlayStation, 0 = disable PlayStation prompts
+  DUALSENSE_ICONS_PATH=/path/to/icons  Custom folder with platform.ttpf + platform_ps5.input_icons.gfx
+  PROMPTS=auto|xbox|playstation|keys   Live button prompt mode (default: auto)
+  NATIVE_MOUSE=1|0                     Native 1:1 mouse camera look (default: 1)
+  MOUSE_SENS=<rad/count>               Native mouse sensitivity (default: 0.0015)
+  MOUSE_INVERT_Y=0|1                   Invert native mouse Y axis (default: 0)
+  WHEEL_SENS=<step/count>              Weapon/equipment wheel mouse sensitivity (default: 0.008)
+  VEHICLE_AUTO_CENTRE=auto|off|on      Vehicle camera auto-centre policy (default: auto)
+  BINDINGS=/path/to/bindings.ini       Custom keyboard/mouse bindings file
+  BINDINGS_ONLY=1|0                    Disable legacy hardcoded fallback keys (default: 0)
+  PHONE_PHOTO_BACK=0                   Disable 960x536 phone-camera GPU->CPU copy-back
+  RT_COPY_SRV=1                        Experimental workaround for wrong ray tracing on AMD RDNA2
+                                       (RX 6000) with RADV: read copies of positions through an SRV
+                                       (default: 0; unset on such a card, the launcher names it
+                                       in a note; 0 hides the note)
+  HEAP_FIRST_LANE=1|0                  RDNA2 pixel-shader heap index WaveReadLaneFirst override
+                                       (default: on on AMD RDNA2, off elsewhere)
+  HEAP_NONUNIFORM=default|off|<hashes> Compute shaders whose heap indices are marked non-uniform
+                                       (default: 3e28ebd6128bd351 on AMD RDNA2; e.g.
+                                       default,3e7c51f5a390d0f0 for indirect light)
+  MESH_COUNTS=exact                    Opt-in: mesh shaders declare requested output counts instead
+                                       of maxima (LARP_MESH_COUNTS=exact)
+  DSP_PASS=4|0                         Phone-call audio DSP fix mode (default: 4; 0 disables)
+  DSP_PASS_GAIN=5.0                    Phone-call audio DSP gain multiplier (default: 5.0)
+  DSP_PASS_MAX_IR=65536                Max impulse-response length in floats for DSP_PASS=4
+  DSP_PHONE=300,3400|0                 Phone speaker band-pass in Hz, or 0 for dry voice
+  DSP_LOG=1                            Log audio DSP stream activations and phone block peaks
+  LARP_EXE=/path/to/larp.exe           Override larp.exe path (and run it without comparing it to the source)
+  LARP_SRC=/path/to/checkout           larp source checkout that larp.exe is compared with and --rebuild builds
+                                       (default: this directory when it is one, else ./src)
+  D3DCOMPILER_47=/path/to/dll          Native 64-bit d3dcompiler_47.dll (default: bin/, beside larp.exe, deps/)
+  NVIDIA=1|0                           NVIDIA setup for DLSS and Reflex (default: 1 when NVIDIA's kernel driver is loaded)
+  NVIDIA_WINE_DLL_DIR=/path/to/dir     Folder of the NVIDIA driver's nvngx.dll (default: nvidia/wine beside libGLX_nvidia.so.0)
+  MESA_VK_DEVICE_SELECT=...            Optional Vulkan GPU selector (e.g. 1002:7550!)
+  DXVK_FILTER_DEVICE_NAME=...          Optional DXGI GPU name filter
+  VKD3D_FILTER_DEVICE_NAME=...         Optional vkd3d-proton GPU name filter
+EOF
+}
+
+REBUILD=0
+source "$HERE/launcher-options.sh"
+OPTIONS_INI="$HERE/options.ini"
+CHECK_CONFIG=0
+OPTIONS_EXPLICIT=0
+PROBE_MODE=0
+PROBE_ARGS=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    probe) PROBE_MODE=1; shift; PROBE_ARGS=("$@"); break ;;
+    --options)
+      [ $# -ge 2 ] || { echo "error: --options requires a path" >&2; exit 1; }
+      OPTIONS_INI="$2"; OPTIONS_EXPLICIT=1; shift 2
+      ;;
+    --check-config) CHECK_CONFIG=1; shift ;;
+    --game-dir)
+      [ $# -ge 2 ] || { echo "error: --game-dir requires a path" >&2; exit 1; }
+      GAME_DIR="$2"
+      shift 2
+      ;;
+    --rebuild)
+      REBUILD=1
+      shift
+      ;;
+    --fsr4-fg)
+      FSR4_FG=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+if [ "$OPTIONS_EXPLICIT" = 1 ] && [ ! -f "$OPTIONS_INI" ]; then
+  echo "error: options file not found: $OPTIONS_INI" >&2
+  exit 1
+fi
+larp_read_options "$OPTIONS_INI"
+larp_validate_options
+FSR4_FG="${FSR4_FG:-0}"
+if [ "$CHECK_CONFIG" = 1 ]; then
+  larp_print_options
+  exit 0
+fi
+larp_runtime_wrappers
+VKD3D_DIR="${VKD3D_DIR:-$HERE/vkd3d-proton}"
+
+if [ -z "${GAME_DIR:-}" ] && [ -f "$HERE/game-dir.txt" ]; then
+  GAME_DIR="$(awk 'NF { sub(/\r$/, ""); print; exit }' "$HERE/game-dir.txt")"
+fi
+
+if [ -z "${GAME_DIR:-}" ] || [ ! -f "$GAME_DIR/game_scarlett_master.exe" ]; then
+  echo "error: game_scarlett_master.exe not found (GAME_DIR='${GAME_DIR:-}')" >&2
+  usage
+  exit 1
+fi
+GAME_DIR="$(cd "$GAME_DIR" && pwd)"
+
+# The source larp.exe is built from, when it is at hand: the checkout LARP_SRC names, else
+# this directory when the launcher is run from a checkout, else one kept in ./src.
+SRC_DIR="${LARP_SRC:-}"
+if [ -n "$SRC_DIR" ]; then
+  if [ ! -f "$SRC_DIR/.larp-root" ] || [ ! -f "$SRC_DIR/build.sh" ]; then
+    echo "error: LARP_SRC='$SRC_DIR' is not a larp source checkout (it has no .larp-root and build.sh)" >&2
+    exit 1
+  fi
+elif [ -f "$HERE/.larp-root" ]; then
+  SRC_DIR="$HERE"
+elif [ -f "$HERE/src/.larp-root" ]; then
+  SRC_DIR="$HERE/src"
+fi
+SRC_EXE=""
+if [ -n "$SRC_DIR" ]; then
+  SRC_DIR="$(cd "$SRC_DIR" && pwd)"
+  SRC_EXE="${CARGO_TARGET_DIR:-$SRC_DIR/target}/x86_64-pc-windows-msvc/release/larp.exe"
+fi
+
+EXE_PATH="${LARP_EXE:-}"
+if [ "$REBUILD" = 1 ]; then
+  if [ -n "$EXE_PATH" ]; then
+    echo "error: --rebuild runs the larp.exe it builds, so it cannot be used with LARP_EXE" >&2
+    exit 1
+  fi
+  if [ -z "$SRC_DIR" ]; then
+    echo "error: --rebuild needs the larp source: run the launcher from a checkout, keep one in $HERE/src, or set LARP_SRC=/path/to/checkout" >&2
+    exit 1
+  fi
+  if [ -f "$BIN/larp.exe" ]; then
+    # The launcher runs bin/larp.exe when there is one, so the new build takes its place.
+    "$SRC_DIR/build.sh" --deploy "$BIN"
+  else
+    "$SRC_DIR/build.sh"
+    EXE_PATH="${SRC_EXE%/release/larp.exe}/${PROFILE:-release}/larp.exe"
+  fi
+fi
+if [ -z "$EXE_PATH" ]; then
+  if [ -f "$BIN/larp.exe" ]; then
+    EXE_PATH="$BIN/larp.exe"
+  elif [ -f "$HERE/target/x86_64-pc-windows-msvc/release/larp.exe" ]; then
+    EXE_PATH="$HERE/target/x86_64-pc-windows-msvc/release/larp.exe"
+  elif [ -n "$SRC_EXE" ] && [ -f "$SRC_EXE" ]; then
+    EXE_PATH="$SRC_EXE"
+  fi
+fi
+if [ -z "$EXE_PATH" ] || [ ! -f "$EXE_PATH" ]; then
+  echo "error: larp.exe not found (checked $BIN/larp.exe and target/x86_64-pc-windows-msvc/release/larp.exe; run ./build.sh, use --rebuild, or set LARP_EXE=...)" >&2
+  exit 1
+fi
+EXE_PATH="$(cd "$(dirname "$EXE_PATH")" && pwd)/$(basename "$EXE_PATH")"
+
+HAS_PATCHED_VKD3D=0
+if [ "$VKD3D_DIR" = proton ]; then
+  : # Explicitly use the selected Proton runner's stock DLLs.
+elif [ -f "$VKD3D_DIR/d3d12.dll" ] && [ -f "$VKD3D_DIR/d3d12core.dll" ]; then
+  HAS_PATCHED_VKD3D=1
+elif [ -f "$VKD3D_DIR/d3d12.dll" ] || [ -f "$VKD3D_DIR/d3d12core.dll" ]; then
+  echo "error: incomplete $VKD3D_DIR/ directory (need both d3d12.dll and d3d12core.dll)" >&2
+  exit 1
+elif [ "${VKD3D_STRIX_HALO_UMA:-0}" = 1 ] && [ "$VKD3D_DIR" = "$HERE/vkd3d-proton-strix-halo" ]; then
+  echo "error: VKD3D_STRIX_HALO_UMA=1 needs d3d12.dll and d3d12core.dll in $VKD3D_DIR/ (the build with the Strix Halo UMA patch), or VKD3D_DIR=... naming a build of your own with it" >&2
+  exit 1
+else
+  echo "warning: $VKD3D_DIR/{d3d12,d3d12core}.dll not present; using Proton's stock vkd3d-proton (AMD RADV users should apply patches/vkd3d-proton-wave32.patch + patches/dxil-spirv-typed-uav-coherence.patch)" >&2
+fi
+
+for vc_dll in msvcp140.dll vcruntime140.dll; do
+  if [ ! -f "$BIN/$vc_dll" ]; then
+    echo "warning: $BIN/$vc_dll not found (base larp extraction may be incomplete; falling back to Wine builtin)" >&2
+  fi
+done
+
+win_path() {
+  if [[ $1 =~ ^[A-Za-z]: ]]; then printf '%s' "$1"; else printf 'Z:%s' "${1//\//\\}"; fi
+}
+
+# Verify a file is a 64-bit Windows PE (COFF machine 0x8664)
+is_pe64() {
+  local f="$1" mz off machine
+  [ -f "$f" ] || return 1
+  mz="$(od -An -tx2 -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [ "$mz" = "5a4d" ] || return 1
+  off="$(od -An -tu4 -j60 -N4 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [[ "$off" =~ ^[0-9]+$ ]] || return 1
+  machine="$(od -An -tx2 -j$((off + 4)) -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [ "$machine" = "8664" ]
+}
+
+# Atomically install a file if missing, a symlink, or different in content.
+# Never writes through an existing destination symlink or hardlink.
+install_if_changed() {
+  local src="$1" dst="$2" required="${3:-0}" tmp
+  if [ ! -f "$src" ]; then
+    if [ "$required" = "1" ]; then
+      echo "error: required file missing: $src" >&2
+      return 1
+    fi
+    return 0
+  fi
+  if [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+  if install -m 0644 "$src" "$tmp" && mv -fT "$tmp" "$dst"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  echo "error: failed to install $src -> $dst" >&2
+  return 1
+}
+
+# Whether the machine has an AMD GPU (PCI vendor 0x1002, display class)
+has_amd_gpu() {
+  local dev
+  for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1002" ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in
+      0x03*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# Whether PCI device ID $1 (as sysfs gives it, 0x73bf) is an AMD RDNA2 card: Navi 21 to
+# Navi 24, the RX 6000 and Radeon PRO W6000 series. 0x73f0 is left out of Navi 23's range:
+# it is a Navi 33 (RDNA3).
+is_rdna2_device() {
+  case "$1" in
+    0x73a?|0x73bf|0x73c?|0x73d?|0x73e?|0x73ff|0x742[0-4]|0x743f) return 0 ;;
+  esac
+  return 1
+}
+
+# Whether the game plays on an AMD RDNA2 card. $1 is MESA_VK_DEVICE_SELECT in lower case:
+# where it names a card (vendor:device) that card alone is asked, else any display-class
+# AMD device of the machine counts.
+has_rdna2_gpu() {
+  local select="${1:-}" dev
+  if [[ "$select" =~ ^0*([0-9a-f]{1,4}):0*([0-9a-f]{1,4}) ]]; then
+    [ "${BASH_REMATCH[1]}" = "1002" ] && is_rdna2_device "0x${BASH_REMATCH[2]}"
+    return
+  fi
+  for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1002" ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in
+      0x03*)
+        if is_rdna2_device "$(cat "$dev/device" 2>/dev/null)"; then
+          return 0
+        fi
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Whether PCI device ID $1 (as sysfs gives it) is the graphics of an AMD Strix Halo chip
+# (Ryzen AI Max, Radeon 8050S and 8060S): the one device the UMA patch acts on.
+is_strix_halo_device() {
+  [ "$1" = "0x1586" ]
+}
+
+# Whether the game plays on Strix Halo graphics. $1 as for has_rdna2_gpu. Like that check it
+# reads the PCI devices, so with a second AMD card chosen by VKD3D_FILTER_DEVICE_NAME it
+# still answers yes; vkd3d-proton itself tests the device the game runs on.
+has_strix_halo_gpu() {
+  local select="${1:-}" dev
+  if [[ "$select" =~ ^0*([0-9a-f]{1,4}):0*([0-9a-f]{1,4}) ]]; then
+    [ "${BASH_REMATCH[1]}" = "1002" ] && is_strix_halo_device "0x${BASH_REMATCH[2]}"
+    return
+  fi
+  for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1002" ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in
+      0x03*)
+        if is_strix_halo_device "$(cat "$dev/device" 2>/dev/null)"; then
+          return 0
+        fi
+        ;;
+    esac
+  done
+  return 1
+}
+
+proton_has_wine() {
+  local dir="$1"
+  if [ -x "$dir/files/bin/wine" ] && [ -x "$dir/files/bin/wineserver" ]; then
+    return 0
+  fi
+  if [ -x "$dir/bin/wine" ] && [ -x "$dir/bin/wineserver" ]; then
+    return 0
+  fi
+  return 1
+}
+
+find_proton() {
+  if [ -n "${PROTON:-}" ]; then
+    printf '%s\n' "$PROTON"
+    return 0
+  fi
+
+  local roots=(
+    "/usr/share/steam/compatibilitytools.d"
+    "${HOME}/.steam/root/compatibilitytools.d"
+    "${HOME}/.steam/steam/compatibilitytools.d"
+    "${HOME}/.local/share/Steam/compatibilitytools.d"
+    "${HOME}/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d"
+    "${HOME}/.steam/root/steamapps/common"
+    "${HOME}/.steam/steam/steamapps/common"
+    "${HOME}/.local/share/Steam/steamapps/common"
+    "${HOME}/.var/app/com.valvesoftware.Steam/data/Steam/steamapps/common"
+  )
+
+  local root cand best
+
+  pick_exact() {
+    local name="$1"
+    for root in "${roots[@]}"; do
+      [ -d "$root" ] || continue
+      if proton_has_wine "$root/$name"; then
+        printf '%s\n' "$root/$name"
+        return 0
+      fi
+    done
+    return 1
+  }
+
+  # Match "$root"/"$prefix"* without word-splitting and pick the newest version basename across all roots.
+  pick_newest_prefix() {
+    local prefix="$1" digits_only="${2:-0}"
+    local matches=()
+    shopt -s nullglob
+    for root in "${roots[@]}"; do
+      [ -d "$root" ] || continue
+      if [ "$digits_only" = "1" ]; then
+        for cand in "$root"/"$prefix"[0-9]*; do
+          if proton_has_wine "$cand"; then
+            matches+=("$(basename "$cand")"$'\t'"$cand")
+          fi
+        done
+      else
+        for cand in "$root"/"$prefix"*; do
+          if proton_has_wine "$cand"; then
+            matches+=("$(basename "$cand")"$'\t'"$cand")
+          fi
+        done
+      fi
+    done
+    shopt -u nullglob
+    if [ ${#matches[@]} -gt 0 ]; then
+      best="$(printf '%s\n' "${matches[@]}" | sort -t $'\t' -k1,1rV | head -n 1 | cut -f2-)"
+      if [ -n "$best" ]; then
+        printf '%s\n' "$best"
+        return 0
+      fi
+    fi
+    return 1
+  }
+
+  pick_exact "proton-cachyos-native" && return 0
+  pick_exact "proton-cachyos" && return 0
+  pick_newest_prefix "GE-Proton" && return 0
+  pick_exact "Proton - Experimental" && return 0
+  pick_newest_prefix "Proton " 1 && return 0
+  pick_newest_prefix "Proton" && return 0
+  return 1
+}
+
+PROTON="$(find_proton || true)"
+PROTON="${PROTON%/}"
+if [ -z "$PROTON" ]; then
+  echo "error: could not auto-detect Proton. Set PROTON=/path/to/Proton and retry." >&2
+  exit 1
+fi
+if [ ! -d "$PROTON" ]; then
+  echo "error: PROTON='$PROTON' does not exist or is not a directory" >&2
+  exit 1
+fi
+PROTON="$(cd "$PROTON" && pwd)"
+
+if [ -x "$PROTON/files/bin/wine" ]; then
+  WINE="$PROTON/files/bin/wine"
+  WINESERVER_BIN="$PROTON/files/bin/wineserver"
+  PROTON_LIB="$PROTON/files"
+elif [ -x "$PROTON/bin/wine" ]; then
+  WINE="$PROTON/bin/wine"
+  WINESERVER_BIN="$PROTON/bin/wineserver"
+  PROTON_LIB="$PROTON"
+else
+  echo "error: PROTON='$PROTON' does not contain an executable files/bin/wine or bin/wine" >&2
+  exit 1
+fi
+
+if [ ! -x "$WINESERVER_BIN" ]; then
+  echo "error: wineserver not found or not executable at $WINESERVER_BIN" >&2
+  exit 1
+fi
+
+mkdir -p "$HERE/cache/mesa" "$HERE/data" "$HERE/logs" "$HERE/prefix"
+
+# Run from a source checkout, keep what lands in it out of git without naming
+# any of it in the repository: each directory written here ignores itself (the
+# form larp.exe accepts for cache and data), and a game dump placed inside the
+# checkout goes into the clone's own exclude file, which is never committed.
+if [ -f "$HERE/.larp-root" ]; then
+  for d in cache data logs prefix; do
+    [ -e "$HERE/$d/.gitignore" ] || printf '*\n' > "$HERE/$d/.gitignore"
+  done
+  GAME_REAL="$(realpath "$GAME_DIR")"
+  if command -v git >/dev/null 2>&1 \
+      && GIT_TOP="$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null)" \
+      && [ "${GAME_REAL#"$GIT_TOP"/}" != "$GAME_REAL" ] \
+      && ! git -C "$GIT_TOP" check-ignore -q "$GAME_REAL"; then
+    GIT_EXCLUDE="$(cd "$GIT_TOP" && realpath -m "$(git rev-parse --git-path info/exclude)")"
+    {
+      mkdir -p "$(dirname "$GIT_EXCLUDE")"
+      if [ -s "$GIT_EXCLUDE" ] && [ -n "$(tail -c 1 "$GIT_EXCLUDE")" ]; then printf '\n' >> "$GIT_EXCLUDE"; fi
+      printf '/%s/\n' "$(printf '%s' "${GAME_REAL#"$GIT_TOP"/}" | sed 's/[][\\*?]/\\&/g')" >> "$GIT_EXCLUDE"
+    } 2>/dev/null || true
+    if git -C "$GIT_TOP" check-ignore -q "$GAME_REAL"; then
+      echo "note: added $GAME_REAL to $GIT_EXCLUDE so git ignores the game files" >&2
+    else
+      echo "warning: $GAME_REAL is inside this checkout and git does not ignore it; do not commit it" >&2
+    fi
+  fi
+fi
+
+CONSOLE="${CONSOLE:-series-x}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+if [ "$PROBE_MODE" = 1 ]; then
+  LOG="$HERE/logs/probe-$STAMP.log"
+  if [ -e "$LOG" ]; then LOG="$(mktemp "$HERE/logs/probe-$STAMP.XXXXXX.log")"; else : > "$LOG"; fi
+else
+  if [ -f "$HERE/logs/play.log" ] && [ ! -L "$HERE/logs/play.log" ]; then
+    mv "$HERE/logs/play.log" "$HERE/logs/play-prev-$STAMP.log"
+  fi
+  LOG="$HERE/logs/play-$STAMP.log"
+  if [ -e "$LOG" ]; then
+    LOG="$(mktemp "$HERE/logs/play-$STAMP.XXXXXX.log")"
+  else
+    : > "$LOG"
+  fi
+  ln -sfn "$(basename "$LOG")" "$HERE/logs/play.log"
+fi
+
+# Which build runs. larp.exe carries the commit it was built from, with -dirty after it when
+# the source differed from that commit (apps/larp/src/stamp.rs), and the launcher reads that
+# out of the file. With the source at hand it says when larp.exe is not the build of that
+# source: bin/larp.exe is what runs when it exists, whatever was pulled or built since.
+# LARP_EXE names a build on purpose, so one given that way is not compared.
+# SOURCE_PATHS is what counts as source, as in apps/larp/build.rs (SOURCE).
+SOURCE_PATHS=(apps crates shaders Cargo.toml Cargo.lock rust-toolchain.toml .cargo)
+EXE_STAMP="$(LC_ALL=C grep -a -o -m 1 'larp-build-stamp:[0-9a-f]\{40\}\(-dirty\)\{0,1\};' -- "$EXE_PATH" 2>/dev/null | head -n 1 || true)"
+EXE_STAMP="${EXE_STAMP#larp-build-stamp:}"
+EXE_STAMP="${EXE_STAMP%;}"
+EXE_COMMIT="${EXE_STAMP%-dirty}"
+EXE_BUILD="unknown"
+if [ -n "$EXE_STAMP" ]; then
+  EXE_BUILD="${EXE_COMMIT:0:7}${EXE_STAMP#"$EXE_COMMIT"}"
+fi
+STALE=""
+STALE_ADVICE="Run $0 --rebuild to build that source and run it"
+if [ -z "${LARP_EXE:-}" ] && [ -n "$SRC_DIR" ] && command -v git >/dev/null 2>&1 \
+    && SRC_TOP="$(git -C "$SRC_DIR" rev-parse --show-toplevel 2>/dev/null)" && [ "$SRC_TOP" -ef "$SRC_DIR" ] \
+    && SRC_COMMIT="$(git -C "$SRC_DIR" rev-parse --verify HEAD 2>/dev/null)"; then
+  SRC_CHANGED="$(git -C "$SRC_DIR" --no-optional-locks status --porcelain --untracked-files=normal -- "${SOURCE_PATHS[@]}" 2>/dev/null | head -n 1 || true)"
+  if [ -z "$EXE_STAMP" ]; then
+    STALE="does not say which commit it was built from, so it may not be a build of the source in $SRC_DIR (at ${SRC_COMMIT:0:7})"
+  elif [ "$EXE_COMMIT" != "$SRC_COMMIT" ]; then
+    APART=""
+    if git -C "$SRC_DIR" merge-base --is-ancestor "$EXE_COMMIT" "$SRC_COMMIT" 2>/dev/null; then
+      APART=", $(git -C "$SRC_DIR" rev-list --count "$EXE_COMMIT..$SRC_COMMIT") commits later"
+    elif git -C "$SRC_DIR" merge-base --is-ancestor "$SRC_COMMIT" "$EXE_COMMIT" 2>/dev/null; then
+      APART=", $(git -C "$SRC_DIR" rev-list --count "$SRC_COMMIT..$EXE_COMMIT") commits earlier"
+      STALE_ADVICE="larp.exe is the newer of the two: $0 --rebuild would go back to that source"
+    fi
+    STALE="was built from commit ${EXE_COMMIT:0:7}, and the source in $SRC_DIR is at ${SRC_COMMIT:0:7}$APART"
+  elif [ "$EXE_STAMP" = "$EXE_COMMIT" ] && [ -n "$SRC_CHANGED" ]; then
+    STALE="was built from commit ${EXE_COMMIT:0:7} as committed, and the source in $SRC_DIR has uncommitted changes"
+  elif [ "$EXE_STAMP" != "$EXE_COMMIT" ] && [ -z "$SRC_CHANGED" ]; then
+    STALE="was built with uncommitted changes that the source in $SRC_DIR (at ${SRC_COMMIT:0:7}) does not have"
+  elif [ -f "$SRC_EXE" ] && [ "$SRC_EXE" -nt "$EXE_PATH" ] && ! cmp -s -- "$SRC_EXE" "$EXE_PATH"; then
+    STALE="is older than the build in $SRC_EXE"
+  fi
+fi
+if [ -n "$STALE" ]; then
+  echo "warning: $EXE_PATH $STALE. $STALE_ADVICE, or set LARP_EXE=$EXE_PATH to run this build without the warning." | tee -a "$LOG" >&2
+fi
+
+# NVIDIA's driver. This launcher starts Proton's wine itself, so what Proton's own `proton`
+# script does for an NVIDIA card is done here: the driver's NGX core (DLSS) and Proton's
+# dxvk-nvapi (Reflex, and what NGX asks the card through) go into the prefix, and DXVK
+# reports the card as NVIDIA's instead of an AMD one. On only where NVIDIA's kernel driver
+# is loaded: without it nothing here changes the environment or the prefix. NVIDIA=0 keeps
+# it off on a machine that has the driver but plays on another card (as does a
+# MESA_VK_DEVICE_SELECT that names another vendor's card); NVIDIA=1 forces it.
+NVIDIA_ON=0
+MESA_SELECT="${MESA_VK_DEVICE_SELECT:-}"
+MESA_SELECT="${MESA_SELECT,,}"
+case "${NVIDIA:-auto}" in
+  1)
+    NVIDIA_ON=1
+    NVIDIA_WHY="NVIDIA=1"
+    ;;
+  0)
+    NVIDIA_WHY="NVIDIA=0"
+    ;;
+  auto)
+    if [ ! -e /proc/driver/nvidia/version ]; then
+      NVIDIA_WHY="no NVIDIA kernel driver"
+    elif [[ "$MESA_SELECT" =~ ^[0-9a-f]{1,4}: ]] && [[ ! "$MESA_SELECT" =~ ^0*10de: ]]; then
+      NVIDIA_WHY="MESA_VK_DEVICE_SELECT names another vendor's card"
+    else
+      NVIDIA_ON=1
+      NVIDIA_WHY="kernel driver loaded"
+    fi
+    ;;
+  *)
+    echo "error: NVIDIA must be 1, 0 or auto (got '$NVIDIA')" >&2
+    exit 1
+    ;;
+esac
+
+# larp.exe loads _nvngx.dll, then nvngx.dll.
+has_ngx_core() { is_pe64 "$1/_nvngx.dll" || is_pe64 "$1/nvngx.dll"; }
+
+# The folder of the driver's Wine DLLs: nvidia/wine beside the libGLX_nvidia.so.0 the
+# loader would take, which is how Proton finds it, then where distributions are known to
+# put it.
+find_nvidia_wine_dir() {
+  local cands=() ld_dirs=() ldconfig_bin lib dir
+  # The loader looks in LD_LIBRARY_PATH before its cache.
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    IFS=: read -r -a ld_dirs <<< "$LD_LIBRARY_PATH"
+    for dir in "${ld_dirs[@]}"; do
+      if [ -n "$dir" ] && [ -e "$dir/libGLX_nvidia.so.0" ]; then
+        cands+=("$(dirname "$(readlink -f "$dir/libGLX_nvidia.so.0")")/nvidia/wine")
+      fi
+    done
+  fi
+  for ldconfig_bin in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
+    command -v "$ldconfig_bin" >/dev/null 2>&1 || continue
+    while IFS= read -r lib; do
+      [ -e "$lib" ] || continue
+      cands+=("$(dirname "$(readlink -f "$lib")")/nvidia/wine")
+    done < <("$ldconfig_bin" -p 2>/dev/null | awk '/libGLX_nvidia\.so\.0 / && /x86-64/ && sub(/^.* => /, "")')
+    break
+  done
+  cands+=(
+    /usr/lib/nvidia/wine
+    /usr/lib64/nvidia/wine
+    /usr/lib/x86_64-linux-gnu/nvidia/wine
+    /run/opengl-driver/lib/nvidia/wine
+  )
+  for dir in "${cands[@]}"; do
+    if has_ngx_core "$dir"; then
+      (cd "$dir" && pwd)
+      return 0
+    fi
+  done
+  return 1
+}
+
+NVIDIA_NGX_DIR=""
+NVAPI_DIR=""
+if [ "$NVIDIA_ON" -eq 1 ]; then
+  if [ -n "${NVIDIA_WINE_DLL_DIR:-}" ]; then
+    # A folder asked for by name has to be usable: a typo must not fall back silently.
+    if ! has_ngx_core "$NVIDIA_WINE_DLL_DIR"; then
+      echo "error: NVIDIA_WINE_DLL_DIR='$NVIDIA_WINE_DLL_DIR' has no 64-bit _nvngx.dll or nvngx.dll (unset it to have the launcher look for the driver's folder)" >&2
+      exit 1
+    fi
+    NVIDIA_NGX_DIR="$(cd "$NVIDIA_WINE_DLL_DIR" && pwd)"
+  else
+    NVIDIA_NGX_DIR="$(find_nvidia_wine_dir || true)"
+    if [ -z "$NVIDIA_NGX_DIR" ]; then
+      echo "warning: the NVIDIA driver's Wine DLLs (nvidia/wine/nvngx.dll) were not found, so DLSS will not be available. Install the driver's userspace package for your distribution, or set NVIDIA_WINE_DLL_DIR=/path/to/nvidia/wine." >&2
+    fi
+  fi
+  for nvapi_dir in \
+    "$PROTON_LIB/lib/wine/nvapi/x86_64-windows" \
+    "$PROTON_LIB/lib64/wine/nvapi/x86_64-windows" \
+    "$PROTON_LIB/lib64/wine/nvapi" \
+    "$PROTON_LIB/lib/wine/nvapi"; do
+    if is_pe64 "$nvapi_dir/nvapi64.dll"; then
+      NVAPI_DIR="$nvapi_dir"
+      break
+    fi
+  done
+  if [ -z "$NVAPI_DIR" ]; then
+    echo "warning: $PROTON ships no dxvk-nvapi (nvapi64.dll), so DLSS and Reflex will not be available. Use a Proton build that has it (Proton-CachyOS, GE-Proton, or Steam Proton)." >&2
+  fi
+fi
+
+# Wine / Proton runtime (set WINEDLLPATH before wineboot; leave LD_LIBRARY_PATH untouched)
+export WINEPREFIX="$HERE/prefix"
+export WINESERVER="$WINESERVER_BIN"
+export WINEDEBUG="${WINEDEBUG:-fixme-all}"
+export WINEFSYNC="${WINEFSYNC:-1}"
+export GLIBC_TUNABLES="glibc.pthread.rseq=0"
+NVAPI_OVERRIDES=""
+if [ -n "$NVAPI_DIR" ]; then
+  # With dxvk-nvapi there to answer, DXVK shows the card as NVIDIA's (it hides it otherwise).
+  NVAPI_OVERRIDES="nvapi64=n;nvofapi64=n;"
+  export DXVK_ENABLE_NVAPI="${DXVK_ENABLE_NVAPI:-1}"
+fi
+if [ -n "$NVIDIA_NGX_DIR" ]; then
+  # NGX reads this where it cannot ask the adapter for the driver's folder.
+  export NVIDIA_WINE_DLL_DIR="$NVIDIA_NGX_DIR"
+fi
+# Our overrides always win: Steam (non-Steam shortcut, Game Mode) exports its own WINEDLLOVERRIDES
+# (e.g. dxgi=n); an inherited d3d12=b or dxgi=b would leave Wine's builtin D3D12 without a host device.
+# Inherited entries for the DLLs we own are dropped; the rest are kept. With dxvk-nvapi in the
+# prefix, its two DLLs are owned as well.
+larp_dll_overrides() {
+  local own="d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3d11=n,b;d3dcompiler_47=n,b;${NVAPI_OVERRIDES}mmdevapi=b;winemenubuilder.exe=d"
+  local kept_dlls="" entry name entries=()
+  # Split into an array, not by an unquoted expansion: Wine takes entries such as
+  # '*dxgi=n', which the shell would otherwise match against the files in this directory.
+  IFS=';' read -r -a entries <<< "${1:-}"
+  for entry in "${entries[@]}"; do
+    name=${entry%%=*}
+    case "$name" in
+      d3d12|d3d12core|dxgi|d3d11|d3dcompiler_47|mmdevapi|winemenubuilder.exe|'') ;;
+      nvapi64|nvofapi64) [ -n "$NVAPI_OVERRIDES" ] || kept_dlls="${kept_dlls:+$kept_dlls;}$entry" ;;
+      *) kept_dlls="${kept_dlls:+$kept_dlls;}$entry" ;;
+    esac
+  done
+  printf '%s\n' "${kept_dlls:+$kept_dlls;}$own"
+}
+WINEDLLOVERRIDES="$(larp_dll_overrides "${WINEDLLOVERRIDES:-}")"; export WINEDLLOVERRIDES
+export DISABLE_LSFGVK=1
+
+DLLPATHS=()
+for d in lib/vkd3d lib64/vkd3d lib/wine lib64/wine; do
+  [ -d "$PROTON_LIB/$d" ] && DLLPATHS+=("$PROTON_LIB/$d")
+done
+if [ ${#DLLPATHS[@]} -gt 0 ]; then
+  WINEDLLPATH="$(IFS=:; printf '%s' "${DLLPATHS[*]}")${WINEDLLPATH:+:$WINEDLLPATH}"
+  export WINEDLLPATH
+fi
+
+# Serialize prefix initialization & DLL syncing so concurrent launches cannot race
+LOCK_FD=""
+if command -v flock >/dev/null 2>&1; then
+  exec {LOCK_FD}>"$WINEPREFIX/.larp-setup.lock"
+  flock "$LOCK_FD"
+fi
+
+SYS32="$WINEPREFIX/drive_c/windows/system32"
+RUNNER_STAMP="$WINEPREFIX/.larp-proton-runner"
+MANAGED_VKD3D_FILE="$WINEPREFIX/.larp-managed-vkd3d"
+PROTON_REAL="$(readlink -f "$PROTON" 2>/dev/null || printf '%s' "$PROTON")"
+PROTON_VER="$(head -n 1 "$PROTON/version" 2>/dev/null || true)"
+PROTON_ID="${PROTON_REAL}|${PROTON_VER}"
+PREV_RUNNER="$(cat "$RUNNER_STAMP" 2>/dev/null || true)"
+
+# Initialize or update Wine prefix if missing required artifacts or Proton runner changed
+if [ ! -s "$WINEPREFIX/system.reg" ] || [ ! -f "$SYS32/kernel32.dll" ] || [ "$PREV_RUNNER" != "$PROTON_ID" ]; then
+  echo "Initializing/updating Wine prefix at $WINEPREFIX (proton=$(basename "$PROTON")) ..." | tee -a "$LOG"
+  set +e
+  "$WINE" wineboot -u >>"$LOG" 2>&1
+  wb_rc=$?
+  "$WINESERVER_BIN" -w >>"$LOG" 2>&1
+  ws_rc=$?
+  set -e
+  if [ "$wb_rc" -ne 0 ] || [ "$ws_rc" -ne 0 ] || [ ! -s "$WINEPREFIX/system.reg" ] || [ ! -f "$SYS32/kernel32.dll" ]; then
+    {
+      echo "error: Wine prefix initialization failed (wineboot=$wb_rc, wineserver=$ws_rc)"
+      echo "Proton: $PROTON"
+      echo "Last 30 lines of $LOG:"
+      tail -n 30 -- "$LOG"
+    } >&2
+    exit 1
+  fi
+fi
+
+# Install patched vkd3d-proton (Wave32 cap + TypedBuffer coherence face fix) if present.
+# VKD3D_PROTON_USED says which build went into the prefix; the log records it.
+if [ "$HAS_PATCHED_VKD3D" -eq 1 ]; then
+  for vkd_dll in d3d12.dll d3d12core.dll; do
+    if ! is_pe64 "$VKD3D_DIR/$vkd_dll"; then
+      echo "error: $VKD3D_DIR/$vkd_dll is missing or not a 64-bit PE DLL" >&2
+      exit 1
+    fi
+    install_if_changed "$VKD3D_DIR/$vkd_dll" "$SYS32/$vkd_dll" 1
+  done
+  VKD3D_PROTON_USED="patched ($VKD3D_DIR)"
+else
+  VKD3D_PROTON_USED="none (the prefix's own d3d12)"
+  # Fall back to Proton's 64-bit vkd3d-proton DLLs if available
+  FOUND_PROTON_VKD3D=0
+  for vkd_dir in \
+    "$PROTON_LIB/lib/wine/vkd3d-proton/x86_64-windows" \
+    "$PROTON_LIB/lib64/wine/vkd3d-proton/x86_64-windows" \
+    "$PROTON_LIB/lib64/wine/vkd3d-proton" \
+    "$PROTON_LIB/lib/wine/vkd3d-proton"; do
+    if is_pe64 "$vkd_dir/d3d12.dll" && is_pe64 "$vkd_dir/d3d12core.dll"; then
+      install_if_changed "$vkd_dir/d3d12.dll" "$SYS32/d3d12.dll" 1
+      install_if_changed "$vkd_dir/d3d12core.dll" "$SYS32/d3d12core.dll" 1
+      FOUND_PROTON_VKD3D=1
+      VKD3D_PROTON_USED="stock ($vkd_dir)"
+      break
+    fi
+  done
+  if [ "$FOUND_PROTON_VKD3D" -eq 0 ]; then
+    echo "warning: could not find 64-bit vkd3d-proton d3d12.dll/d3d12core.dll in $PROTON; falling back to prefix/Wine builtin d3d12" >&2
+  fi
+  # The patches are for AMD on RADV; without them VKD3D_FORCE_WAVE32 does nothing.
+  if has_amd_gpu; then
+    echo "warning: the patched vkd3d-proton is not in $HERE/vkd3d-proton/. On an AMD GPU the build used instead leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Put the patched d3d12.dll and d3d12core.dll in $HERE/vkd3d-proton/ (see README-LINUX.md)." | tee -a "$LOG" >&2
+  fi
+fi
+
+# Install 64-bit DXVK dxgi.dll from Proton (never fall back to default_pfx, which holds Wine's builtin dxgi)
+DXGI_SRC=""
+DXGI_CANDS=(
+  "$PROTON_LIB/lib/wine/dxvk/x86_64-windows/dxgi.dll"
+  "$PROTON_LIB/lib64/wine/dxvk/x86_64-windows/dxgi.dll"
+  "$PROTON_LIB/lib64/wine/dxvk/dxgi.dll"
+  "$PROTON_LIB/lib/wine/dxvk/dxgi.dll"
+)
+for dxgi_cand in "${DXGI_CANDS[@]}"; do
+  if is_pe64 "$dxgi_cand"; then
+    DXGI_SRC="$dxgi_cand"
+    break
+  fi
+done
+if [ -z "$DXGI_SRC" ]; then
+  {
+    echo "error: could not find a 64-bit DXVK dxgi.dll in $PROTON"
+    echo "Searched:"
+    printf '  %s\n' "${DXGI_CANDS[@]}"
+    echo "Use a Proton build that ships DXVK (Proton-CachyOS, GE-Proton, or Steam Proton)."
+  } >&2
+  exit 1
+fi
+install_if_changed "$DXGI_SRC" "$SYS32/dxgi.dll" 1
+
+# larp.exe compiles its host ray-tracing compute shaders with d3dcompiler_47. Wine's
+# builtin compiler (libvkd3d-shader) is reported to fail on them (Load4 and InterlockedAdd
+# on RWByteAddressBuffer, E5005), which turns host ray tracing off (degraded lighting). A
+# native 64-bit Microsoft d3dcompiler_47.dll named by D3DCOMPILER_47, or found in bin/,
+# beside larp.exe or in deps/, is installed into the prefix. The launcher keeps track of
+# its own copy: what was there before comes back when the source is gone.
+MANAGED_D3DCOMPILER_FILE="$WINEPREFIX/.larp-managed-d3dcompiler"
+PREFIX_D3DCOMPILER="$SYS32/d3dcompiler_47.dll"
+SAVED_D3DCOMPILER="$SYS32/d3dcompiler_47.dll.larp-saved"
+# Wine's own DLLs carry this in their DOS stub.
+is_wine_builtin() { head -c 128 -- "$1" 2>/dev/null | grep -aqE 'Wine (builtin|placeholder) DLL'; }
+
+NATIVE_D3DCOMPILER=""
+d3dcompiler_bad=""
+if [ -n "${D3DCOMPILER_47:-}" ]; then
+  # A path asked for by name has to be usable: a typo must not fall back silently.
+  if ! is_pe64 "$D3DCOMPILER_47"; then
+    echo "error: D3DCOMPILER_47='$D3DCOMPILER_47' is not a 64-bit Windows PE DLL" >&2
+    exit 1
+  fi
+  NATIVE_D3DCOMPILER="$D3DCOMPILER_47"
+else
+  for d3dcompiler_cand in \
+    "$BIN/d3dcompiler_47.dll" \
+    "$(dirname "$EXE_PATH")/d3dcompiler_47.dll" \
+    "$HERE/deps/d3dcompiler_47.dll"; do
+    [ -f "$d3dcompiler_cand" ] || continue
+    if is_pe64 "$d3dcompiler_cand"; then
+      NATIVE_D3DCOMPILER="$d3dcompiler_cand"
+      break
+    fi
+    # bin/ and the directory of larp.exe are usually the same place: one warning.
+    [ "$d3dcompiler_cand" -ef "$d3dcompiler_bad" ] && continue
+    d3dcompiler_bad="$d3dcompiler_cand"
+    echo "warning: ignoring $d3dcompiler_cand: not a 64-bit Windows PE DLL (a 32-bit/SysWOW64 d3dcompiler_47.dll cannot be used by larp.exe)" >&2
+  done
+fi
+if [ -n "$NATIVE_D3DCOMPILER" ]; then
+  if [ ! -f "$MANAGED_D3DCOMPILER_FILE" ] && [ -f "$PREFIX_D3DCOMPILER" ] && [ ! -L "$PREFIX_D3DCOMPILER" ] \
+      && cmp -s "$NATIVE_D3DCOMPILER" "$PREFIX_D3DCOMPILER"; then
+    : # The prefix already has this very DLL, put there by the user: it stays theirs.
+  else
+    # What the prefix had is set aside, not lost: the user's own native copy, or Wine's
+    # builtin, which Wine does not load once its file is gone from system32.
+    if [ ! -f "$MANAGED_D3DCOMPILER_FILE" ] && [ ! -e "$SAVED_D3DCOMPILER" ] \
+        && [ -f "$PREFIX_D3DCOMPILER" ] && [ ! -L "$PREFIX_D3DCOMPILER" ]; then
+      mv -f "$PREFIX_D3DCOMPILER" "$SAVED_D3DCOMPILER"
+    fi
+    install_if_changed "$NATIVE_D3DCOMPILER" "$PREFIX_D3DCOMPILER" 1
+    : > "$MANAGED_D3DCOMPILER_FILE"
+  fi
+else
+  if [ -f "$MANAGED_D3DCOMPILER_FILE" ]; then
+    # Our copy's source is gone: the prefix gets back what it had.
+    rm -f "$PREFIX_D3DCOMPILER"
+    if [ -f "$SAVED_D3DCOMPILER" ]; then
+      mv -f "$SAVED_D3DCOMPILER" "$PREFIX_D3DCOMPILER"
+    fi
+    rm -f "$MANAGED_D3DCOMPILER_FILE"
+  fi
+  if ! is_pe64 "$PREFIX_D3DCOMPILER" || is_wine_builtin "$PREFIX_D3DCOMPILER"; then
+    echo "warning: no native d3dcompiler_47.dll found, so Wine's builtin HLSL compiler is used and host ray tracing may be disabled (degraded lighting). Put a 64-bit Microsoft d3dcompiler_47.dll in $BIN/ or set D3DCOMPILER_47=/path/to/d3dcompiler_47.dll." >&2
+  fi
+fi
+
+# Seed/repair Proton's 64-bit libvkd3d support DLLs (needed by Wine's builtin d3dcompiler_47 -> wined3d
+# chain on fresh prefixes without a native d3dcompiler_47.dll). Search 64-bit paths before flat lib/.
+VKD3D_SRC=""
+for vkd3d_dir in \
+  "$PROTON_LIB/lib/vkd3d/x86_64-windows" \
+  "$PROTON_LIB/lib64/vkd3d/x86_64-windows" \
+  "$PROTON_LIB/share/default_pfx/drive_c/windows/system32" \
+  "$PROTON_LIB/lib64/vkd3d" \
+  "$PROTON_LIB/lib/vkd3d"; do
+  if is_pe64 "$vkd3d_dir/libvkd3d-shader-1.dll"; then
+    VKD3D_SRC="$vkd3d_dir"
+    break
+  fi
+done
+
+PREV_MANAGED_VKD3D=""
+if [ -f "$MANAGED_VKD3D_FILE" ]; then
+  PREV_MANAGED_VKD3D="$(cat "$MANAGED_VKD3D_FILE")"
+fi
+NEW_MANAGED_VKD3D=()
+for vkd3d_dll in libvkd3d-1.dll libvkd3d-shader-1.dll libvkd3d-utils-1.dll; do
+  if [ -n "$VKD3D_SRC" ] && is_pe64 "$VKD3D_SRC/$vkd3d_dll"; then
+    install_if_changed "$VKD3D_SRC/$vkd3d_dll" "$SYS32/$vkd3d_dll" 1
+    NEW_MANAGED_VKD3D+=("$vkd3d_dll")
+  elif printf '%s\n' "$PREV_MANAGED_VKD3D" | grep -qxF "$vkd3d_dll"; then
+    # Remove stale launcher-managed copy if user switched to a runner that no longer ships it
+    rm -f "$SYS32/$vkd3d_dll"
+  fi
+done
+if [ ${#NEW_MANAGED_VKD3D[@]} -gt 0 ]; then
+  printf '%s\n' "${NEW_MANAGED_VKD3D[@]}" > "$MANAGED_VKD3D_FILE"
+else
+  rm -f "$MANAGED_VKD3D_FILE"
+fi
+
+# Optional: if user placed 64-bit amdxcffx64.dll for FSR 4 in fsr4/ or bin/fsr/, install it into system32
+FSR4_DLL_FOUND=0
+for fsr4_cand in "$HERE/fsr4/amdxcffx64.dll" "$HERE/bin/fsr/amdxcffx64.dll"; do
+  if is_pe64 "$fsr4_cand"; then
+    install_if_changed "$fsr4_cand" "$SYS32/amdxcffx64.dll"
+    FSR4_DLL_FOUND=1
+    break
+  fi
+done
+
+# FSR 4 frame generation (--fsr4-fg, FSR4_FG=1). Proton's amdxc64.dll hands every FidelityFX
+# request to amdxcffx64.dll only with FSR4_UPGRADE=1 (without it, frame generation stays on
+# 3.1). DXIL_SPIRV_CONFIG=wmma_rdna3_workaround has it report FP8 matrix work on RDNA3 and
+# vkd3d-proton emulate it in FP16 (the bundled build has extended emulation); larp hides it
+# again while the upscaler is made, which keeps FSR 4's upscaler on its INT8 model.
+case "$FSR4_FG" in
+  1|on|yes|true)
+    if [ "$FSR4_DLL_FOUND" != 1 ]; then
+      echo "error: --fsr4-fg needs a 64-bit amdxcffx64.dll in $HERE/fsr4/ or $HERE/bin/fsr/ (the FSR 4 driver DLL; Proton's upscaler manifest lists it as fsr_40_drv)" >&2
+      exit 1
+    fi
+    export FSR4_UPGRADE=1
+    if [ -n "${DXIL_SPIRV_CONFIG:-}" ] && [ "$DXIL_SPIRV_CONFIG" != "wmma_rdna3_workaround" ]; then
+      echo "warning: --fsr4-fg replaces DXIL_SPIRV_CONFIG=$DXIL_SPIRV_CONFIG with wmma_rdna3_workaround" >&2
+    fi
+    export DXIL_SPIRV_CONFIG=wmma_rdna3_workaround
+    FSR4_FG_SHOWN=on
+    ;;
+  *)
+    FSR4_FG_SHOWN=off
+    ;;
+esac
+
+# NVIDIA: the driver's NGX core and Proton's dxvk-nvapi, where larp.exe loads them by name.
+# The launcher lists its own copies with their checksums. One that still is what it put
+# there follows its source (the NGX core has to match the driver) and leaves the prefix
+# when NVIDIA setup is off or the source is gone. Anything else found in their place is
+# not the launcher's: it is set aside first and comes back afterwards. One put over the
+# launcher's copy later is left alone, and stays listed (with the checksum it does not
+# have) so that it is still known as that at the next start.
+MANAGED_NVIDIA_FILE="$WINEPREFIX/.larp-managed-nvidia"
+PREV_MANAGED_NVIDIA=""
+if [ -f "$MANAGED_NVIDIA_FILE" ]; then
+  PREV_MANAGED_NVIDIA="$(cat "$MANAGED_NVIDIA_FILE")"
+fi
+file_sha256() { sha256sum -- "$1" 2>/dev/null | cut -d' ' -f1; }
+NEW_MANAGED_NVIDIA=()
+for nv_dll in _nvngx.dll nvngx.dll nvapi64.dll nvofapi64.dll; do
+  case "$nv_dll" in
+    *nvngx.dll) nv_src="${NVIDIA_NGX_DIR:+$NVIDIA_NGX_DIR/$nv_dll}" ;;
+    *) nv_src="${NVAPI_DIR:+$NVAPI_DIR/$nv_dll}" ;;
+  esac
+  nv_dst="$SYS32/$nv_dll"
+  nv_saved="$nv_dst.larp-saved"
+  nv_hash="$(printf '%s\n' "$PREV_MANAGED_NVIDIA" | awk -v n="$nv_dll" '$1 == n { print $2; exit }')"
+  nv_ours=0
+  if [ -n "$nv_hash" ] && [ -f "$nv_dst" ] && [ ! -L "$nv_dst" ] && [ "$(file_sha256 "$nv_dst")" = "$nv_hash" ]; then
+    nv_ours=1
+  fi
+  if [ -n "$nv_src" ] && is_pe64 "$nv_src"; then
+    if [ "$nv_ours" -eq 0 ] && { [ -e "$nv_dst" ] || [ -L "$nv_dst" ]; }; then
+      if [ -f "$nv_dst" ] && [ ! -L "$nv_dst" ] && cmp -s "$nv_src" "$nv_dst"; then
+        if [ -n "$nv_hash" ]; then
+          # Where the launcher had a copy, this very DLL is its own: a start that was
+          # stopped between the copy and the list leaves it like this.
+          NEW_MANAGED_NVIDIA+=("$nv_dll $(file_sha256 "$nv_dst")")
+        fi
+        continue # Otherwise it was put there by someone else and stays theirs.
+      fi
+      if [ -z "$nv_hash" ] && [ ! -e "$nv_saved" ] && [ ! -L "$nv_saved" ]; then
+        mv -f "$nv_dst" "$nv_saved"
+      else
+        if [ -n "$nv_hash" ]; then
+          NEW_MANAGED_NVIDIA+=("$nv_dll $nv_hash")
+        fi
+        echo "warning: $nv_dst is not the launcher's copy and is left as it is; delete it to have the launcher install $nv_src" >&2
+        continue
+      fi
+    fi
+    install_if_changed "$nv_src" "$nv_dst" 1
+    NEW_MANAGED_NVIDIA+=("$nv_dll $(file_sha256 "$nv_dst")")
+  else
+    if [ "$nv_ours" -eq 1 ]; then
+      rm -f "$nv_dst"
+    elif [ -n "$nv_hash" ] && { [ -e "$nv_dst" ] || [ -L "$nv_dst" ]; }; then
+      NEW_MANAGED_NVIDIA+=("$nv_dll $nv_hash")
+    fi
+    if [ ! -e "$nv_dst" ] && [ ! -L "$nv_dst" ] && { [ -e "$nv_saved" ] || [ -L "$nv_saved" ]; }; then
+      mv -f "$nv_saved" "$nv_dst"
+    fi
+  fi
+done
+if [ ${#NEW_MANAGED_NVIDIA[@]} -gt 0 ]; then
+  printf '%s\n' "${NEW_MANAGED_NVIDIA[@]}" > "$MANAGED_NVIDIA_FILE"
+else
+  rm -f "$MANAGED_NVIDIA_FILE"
+fi
+
+printf '%s\n' "$PROTON_ID" > "$RUNNER_STAMP"
+
+if [ -n "$LOCK_FD" ]; then
+  exec {LOCK_FD}>&-
+fi
+
+# A launch via a Steam (non-Steam-game) shortcut injects its own Fossilize capture layer
+# (ENABLE_VK_LAYER_VALVE_steam_fossilize_1=1, STEAM_FOSSILIZE_DUMP_PATH=...) and its
+# own MESA_SHADER_CACHE_DIR/MAX_SIZE (Steam's shadercache, usually 5G), which an
+# inherited ${VAR:-default} below would keep. The Fossilize layer re-records every
+# one of larp's ~83,600 recreated pipelines on each boot (a ~244 MB .foz dump per
+# run, Steam's own, never read back here) and costs CPU per pipeline creation for
+# no benefit; Steam's cache override starves larp's own Mesa shader cache of its
+# directory and size. Both are undone unless LARP_KEEP_STEAM_MESA_CACHE=1 asks to
+# keep Steam's cache (the Fossilize layer is always disabled; it is never useful
+# to this launcher). The cache variables are only Steam's when Steam started the
+# launcher, which its own variables show: set by hand for a start from a terminal,
+# they are the user's and are kept.
+FROM_STEAM=0
+if [ -n "${SteamGameId:-}${SteamAppId:-}${SteamEnv:-}${ENABLE_VK_LAYER_VALVE_steam_fossilize_1:-}" ] \
+  || compgen -v STEAM_FOSSILIZE_ >/dev/null; then
+  FROM_STEAM=1
+fi
+export DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1
+for k in $(env | grep -o '^STEAM_FOSSILIZE_[A-Z0-9_]*' || true); do unset "$k"; done
+if [ "$FROM_STEAM" -eq 1 ] && [ "${LARP_KEEP_STEAM_MESA_CACHE:-0}" != "1" ]; then
+  unset MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE
+fi
+
+# Vulkan / Mesa / vkd3d-proton settings
+export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$HERE/cache/mesa}"
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
+export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
+# no_descriptor_heap avoids a black screen in-world on vkd3d-proton 3.2 + RADV by using
+# VK_EXT_descriptor_buffer instead of VK_EXT_descriptor_heap.
+export VKD3D_CONFIG="${VKD3D_CONFIG:-dxr11,no_descriptor_heap}"
+# Cap WaveLaneCountMax to 32 (and force Wave32 subgroup size on RADV) so larp.exe uses its
+# Wave32 compute lowerings instead of dropping 4 compute shaders (including the face network).
+# Harmless on NVIDIA GPUs (already max=32). Set VKD3D_FORCE_WAVE32=0 to disable.
+export VKD3D_FORCE_WAVE32="${VKD3D_FORCE_WAVE32:-1}"
+# Only the patched build reads it.
+WAVE32_SHOWN="$VKD3D_FORCE_WAVE32"
+if [ "$HAS_PATCHED_VKD3D" -ne 1 ]; then
+  WAVE32_SHOWN="$VKD3D_FORCE_WAVE32 (no effect: vkd3d-proton is not the patched build)"
+fi
+
+# Wine's Wayland driver (WAYLAND=1), as Proton's own script sets it up for PROTON_ENABLE_WAYLAND:
+# a native Wayland window, which HDR output on a Wayland desktop needs (XWayland windows are
+# SDR). The X11 driver is turned off, which every build obeys; WINE_GRAPHICS_DRIVER is only
+# read by some (GE-Proton), and with it alone the others stay on X11.
+WAYLAND_MODE="x11"
+if [ "${WAYLAND:-0}" = "1" ]; then
+  if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    echo "warning: WAYLAND=1 but WAYLAND_DISPLAY is not set; using X11" >&2
+  elif [ ! -f "$PROTON_LIB/lib/wine/x86_64-unix/winewayland.so" ] && [ ! -f "$PROTON_LIB/lib64/wine/x86_64-unix/winewayland.so" ]; then
+    echo "warning: WAYLAND=1 but $(basename "$PROTON") has no winewayland.so; using X11" >&2
+  else
+    WAYLAND_MODE="wayland"
+    export WINE_GRAPHICS_DRIVER=wayland
+    export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;winex11.drv=d;winewayland.drv=b"
+    export WINE_USE_EGL=1
+    export WINE_DISABLE_FULLSCREEN_HACK=1
+    # GE-Proton's layer that lets Wine give the driver the HDR swapchain's colour space.
+    HDR_LAYER_DIR="$PROTON_LIB/share/hdr-colorspace/explicit_layer.d"
+    if [ -d "$HDR_LAYER_DIR" ] && [ "${DISABLE_WINE_HDR_COLORSPACE_LAYER:-0}" = "0" ]; then
+      export VK_ADD_LAYER_PATH="${VK_ADD_LAYER_PATH:+$VK_ADD_LAYER_PATH:}$HDR_LAYER_DIR"
+      if [ -n "${VK_LAYER_PATH:-}" ]; then export VK_LAYER_PATH="$VK_LAYER_PATH:$HDR_LAYER_DIR"; fi
+      export WINE_HDR_COLORSPACE_LAYER=1
+    fi
+  fi
+fi
+
+# Save supported user overrides before cleaning inherited LARP_* variables
+NO_NETNS="${LARP_NO_NETNS:-0}"
+USER_RESOLUTION="${RESOLUTION:-${LARP_RESOLUTION:-}}"
+USER_FOV_SCALE="${FOV_SCALE:-${LARP_FOV_SCALE:-}}"
+USER_UPSCALER="${UPSCALER:-${LARP_UPSCALER:-}}"
+USER_HDR="${HDR:-${LARP_HDR:-}}"
+USER_HDR_PEAK="${HDR_PEAK:-${LARP_HDR_PEAK:-}}"
+USER_HDR_PAPER_WHITE="${HDR_PAPER_WHITE:-${LARP_HDR_PAPER_WHITE:-}}"
+USER_HDR_UI_WHITE="${HDR_UI_WHITE:-${LARP_HDR_UI_WHITE:-}}"
+USER_HDR_TONEMAP="${HDR_TONEMAP:-${LARP_HDR_TONEMAP:-}}"
+USER_SONY_PAD="${SONY_PAD:-${LARP_SONY_PAD:-}}"
+USER_DUALSENSE_RUMBLE="${DUALSENSE_RUMBLE:-${LARP_DUALSENSE_RUMBLE:-}}"
+USER_RUMBLE_GAIN="${RUMBLE_GAIN:-${LARP_RUMBLE_GAIN:-}}"
+USER_FSR_FG_PROXY="${FSR_FG_PROXY:-${LARP_FSR_FG_PROXY:-}}"
+USER_FSR_SWAPCHAIN_VERSION="${FSR_SWAPCHAIN_VERSION:-${LARP_FSR_SWAPCHAIN_VERSION:-}}"
+USER_HAPTICS_GAIN_DB="${HAPTICS_GAIN_DB:-${LARP_HAPTICS_GAIN_DB:-}}"
+USER_HAPTICS_LOG="${HAPTICS_LOG:-${LARP_HAPTICS_LOG:-}}"
+USER_SPEAKER="${SPEAKER:-${LARP_SPEAKER:-}}"
+USER_SPEAKER_GAIN_DB="${SPEAKER_GAIN_DB:-${LARP_SPEAKER_GAIN_DB:-}}"
+USER_SPEAKER_SCANNER="${SPEAKER_SCANNER:-${LARP_SPEAKER_SCANNER:-}}"
+USER_PAD_EFFECTS_LOG="${PAD_EFFECTS_LOG:-${LARP_PAD_EFFECTS_LOG:-}}"
+USER_DUALSENSE_ICONS="${DUALSENSE_ICONS:-${LARP_DUALSENSE_ICONS:-auto}}"
+USER_DUALSENSE_ICONS_PATH="${DUALSENSE_ICONS_PATH:-${LARP_DUALSENSE_ICONS_PATH:-}}"
+USER_PHONE_PHOTO_BACK="${PHONE_PHOTO_BACK:-${LARP_PHONE_PHOTO_BACK:-}}"
+USER_RT_COPY_SRV="${RT_COPY_SRV:-${LARP_RT_COPY_SRV:-}}"
+USER_HEAP_FIRST_LANE="${HEAP_FIRST_LANE:-${LARP_HEAP_FIRST_LANE:-}}"
+USER_HEAP_NONUNIFORM="${HEAP_NONUNIFORM:-${LARP_HEAP_NONUNIFORM:-}}"
+USER_MESH_COUNTS="${MESH_COUNTS:-${LARP_MESH_COUNTS:-}}"
+USER_CACHE_GC="${CACHE_GC:-${LARP_CACHE_GC:-}}"
+USER_DSP_PASS="${DSP_PASS:-${LARP_DSP_PASS:-}}"
+USER_DSP_PASS_GAIN="${DSP_PASS_GAIN:-${LARP_DSP_PASS_GAIN:-}}"
+USER_DSP_PASS_MAX_IR="${DSP_PASS_MAX_IR:-${LARP_DSP_PASS_MAX_IR:-}}"
+USER_DSP_PHONE="${DSP_PHONE:-${LARP_DSP_PHONE:-}}"
+USER_DSP_LOG="${DSP_LOG:-${LARP_DSP_LOG:-}}"
+USER_NATIVE_MOUSE="${NATIVE_MOUSE:-${LARP_NATIVE_MOUSE:-}}"
+USER_MENU_MOUSE="${MENU_MOUSE:-${LARP_MENU_MOUSE:-}}"
+USER_MOUSE_SENS="${MOUSE_SENS:-${LARP_MOUSE_SENS:-}}"
+USER_MOUSE_INVERT_Y="${MOUSE_INVERT_Y:-${LARP_MOUSE_INVERT_Y:-}}"
+USER_WHEEL_SENS="${WHEEL_SENS:-${LARP_WHEEL_SENS:-}}"
+USER_VEHICLE_AUTO_CENTRE="${VEHICLE_AUTO_CENTRE:-${LARP_VEHICLE_AUTO_CENTRE:-}}"
+USER_PROMPTS="${PROMPTS:-${LARP_PROMPTS:-}}"
+USER_BINDINGS="${BINDINGS:-${LARP_BINDINGS:-}}"
+USER_BINDINGS_ONLY="${BINDINGS_ONLY:-${LARP_BINDINGS_ONLY:-}}"
+USER_SDL_PATH="${SDL_PATH:-${LARP_SDL_PATH:-}}"
+USER_FSR_PATH="${LARP_FSR_PATH:-}"
+USER_DLSS_PATH="${LARP_DLSS_PATH:-}"
+USER_STREAMLINE_DIR="${LARP_STREAMLINE_DIR:-}"
+
+# Clear only what the launcher sets below (paths it converts to Windows form, values it
+# decides, and the internal relaunch handle), so a stale one cannot win. Every other
+# LARP_* override reaches the title unless overridden by a short-name option.
+unset LARP_CACHE_DIR LARP_DATA_DIR LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_FSR_PATH LARP_SDL_PATH \
+  LARP_FRAME_RATE LARP_OWNED_DURABLES LARP_BINDINGS LARP_DUALSENSE_ICONS LARP_DUALSENSE_ICONS_PATH \
+  LARP_RELAUNCHED_FROM
+LARP_CACHE_DIR="$(win_path "$HERE/cache")"; export LARP_CACHE_DIR
+LARP_DATA_DIR="$(win_path "$HERE/data")"; export LARP_DATA_DIR
+# A benchmark's frame-times file (bench-larp.sh) is a Linux path: larp.exe opens it as a Windows one.
+if [ -n "${LARP_FRAME_TIMES:-}" ] && [ "${LARP_FRAME_TIMES:0:1}" = / ]; then LARP_FRAME_TIMES="$(win_path "$LARP_FRAME_TIMES")"; export LARP_FRAME_TIMES; fi
+if [ -n "$USER_DLSS_PATH" ]; then LARP_DLSS_PATH="$(win_path "$USER_DLSS_PATH")"; export LARP_DLSS_PATH;
+elif [ -d "$BIN/dlss" ]; then LARP_DLSS_PATH="$(win_path "$BIN/dlss")"; export LARP_DLSS_PATH; fi
+# Without either, larp.exe looks in the streamline folder beside itself.
+if [ -n "$USER_STREAMLINE_DIR" ]; then LARP_STREAMLINE_DIR="$(win_path "$USER_STREAMLINE_DIR")"; export LARP_STREAMLINE_DIR;
+elif [ -d "$BIN/streamline" ]; then LARP_STREAMLINE_DIR="$(win_path "$BIN/streamline")"; export LARP_STREAMLINE_DIR; fi
+if [ -n "$USER_FSR_PATH" ]; then LARP_FSR_PATH="$(win_path "$USER_FSR_PATH")"; export LARP_FSR_PATH;
+elif [ -d "$BIN/fsr" ]; then LARP_FSR_PATH="$(win_path "$BIN/fsr")"; export LARP_FSR_PATH; fi
+if [ -n "$USER_SDL_PATH" ]; then LARP_SDL_PATH="$(win_path "$USER_SDL_PATH")"; export LARP_SDL_PATH;
+elif [ -f "$BIN/SDL3.dll" ]; then LARP_SDL_PATH="$(win_path "$BIN")"; export LARP_SDL_PATH; fi
+if [ -n "$USER_RESOLUTION" ]; then export LARP_RESOLUTION="$USER_RESOLUTION"; fi
+if [ -n "$USER_FOV_SCALE" ]; then export LARP_FOV_SCALE="$USER_FOV_SCALE"; fi
+if [ -n "$USER_UPSCALER" ]; then export LARP_UPSCALER="$USER_UPSCALER"; fi
+if [ -n "$OPT_FRAME_RATE" ]; then export LARP_FRAME_RATE="$OPT_FRAME_RATE"; fi
+export LARP_OWNED_DURABLES="$OPT_OWNED_DURABLES"
+if [ -n "${SHADER_OPT:-}" ]; then export LARP_SHADER_OPT="$SHADER_OPT"; fi
+if [ -n "${MESH_EDGE_FLAGS:-}" ]; then export LARP_MESH_EDGE_FLAGS="$MESH_EDGE_FLAGS"; fi
+if [ -n "$USER_SONY_PAD" ]; then export LARP_SONY_PAD="$USER_SONY_PAD"; fi
+if [ -n "$USER_DUALSENSE_RUMBLE" ]; then export LARP_DUALSENSE_RUMBLE="$USER_DUALSENSE_RUMBLE"; fi
+if [ -n "$USER_RUMBLE_GAIN" ]; then export LARP_RUMBLE_GAIN="$USER_RUMBLE_GAIN"; fi
+# FSR frame generation through AMD's swap chain (it presents and paces the frames): FSR_FG_PROXY=1
+if [ -n "$USER_FSR_FG_PROXY" ]; then export LARP_FSR_FG_PROXY="$USER_FSR_FG_PROXY"; fi
+if [ -n "$USER_FSR_SWAPCHAIN_VERSION" ]; then export LARP_FSR_SWAPCHAIN_VERSION="$USER_FSR_SWAPCHAIN_VERSION"; fi
+if [ -n "$USER_HAPTICS_GAIN_DB" ]; then export LARP_HAPTICS_GAIN_DB="$USER_HAPTICS_GAIN_DB"; fi
+if [ -n "$USER_HAPTICS_LOG" ]; then export LARP_HAPTICS_LOG="$USER_HAPTICS_LOG"; fi
+if [ -n "$USER_SPEAKER" ]; then export LARP_SPEAKER="$USER_SPEAKER"; fi
+if [ -n "$USER_SPEAKER_GAIN_DB" ]; then export LARP_SPEAKER_GAIN_DB="$USER_SPEAKER_GAIN_DB"; fi
+if [ -n "$USER_SPEAKER_SCANNER" ]; then export LARP_SPEAKER_SCANNER="$USER_SPEAKER_SCANNER"; fi
+if [ -n "$USER_PAD_EFFECTS_LOG" ]; then export LARP_PAD_EFFECTS_LOG="$USER_PAD_EFFECTS_LOG"; fi
+if [ -n "$USER_PHONE_PHOTO_BACK" ]; then export LARP_PHONE_PHOTO_BACK="$USER_PHONE_PHOTO_BACK"; fi
+if [ -n "$USER_RT_COPY_SRV" ]; then export LARP_RT_COPY_SRV="$USER_RT_COPY_SRV"; fi
+if [ -n "$USER_HEAP_FIRST_LANE" ]; then export LARP_HEAP_FIRST_LANE="$USER_HEAP_FIRST_LANE"; fi
+if [ -n "$USER_HEAP_NONUNIFORM" ]; then export LARP_HEAP_NONUNIFORM="$USER_HEAP_NONUNIFORM"; fi
+if [ -n "$USER_MESH_COUNTS" ]; then export LARP_MESH_COUNTS="$USER_MESH_COUNTS"; fi
+if [ -n "$USER_CACHE_GC" ]; then export LARP_CACHE_GC="$USER_CACHE_GC"; fi
+# On an RDNA2 card with RT_COPY_SRV neither chosen nor declined: say that the workaround
+# exists. It is not turned on: whether it is needed is known from testers' reports alone.
+if [ -z "$USER_RT_COPY_SRV" ] && [ "$NVIDIA_ON" -eq 0 ] && has_rdna2_gpu "$MESA_SELECT"; then
+  echo "note: this is an AMD RDNA2 card (RX 6000 series). If ray tracing looks wrong or major graphical issues are encountered, start with RT_COPY_SRV=1, an experimental workaround for these cards under RADV (see README-LINUX.md). RT_COPY_SRV=0 hides this note." | tee -a "$LOG" >&2
+fi
+# The Strix Halo UMA opt-in on another GPU, an NVIDIA card beside the Strix Halo chip
+# included: its patch does nothing there.
+if [ "${VKD3D_STRIX_HALO_UMA:-}" = 1 ] && { [ "$NVIDIA_ON" -ne 0 ] || ! has_strix_halo_gpu "$MESA_SELECT"; }; then
+  echo "warning: VKD3D_STRIX_HALO_UMA=1, but the game does not run on AMD Strix Halo graphics (PCI 1002:1586). The patch does nothing on another GPU, and the game still runs on this vkd3d-proton: $VKD3D_PROTON_USED" | tee -a "$LOG" >&2
+fi
+# On Strix Halo graphics with VKD3D_STRIX_HALO_UMA neither chosen nor declined: say that the
+# opt-in exists. It is not turned on: it has not been run in the game.
+if [ -z "${VKD3D_STRIX_HALO_UMA:-}" ] && [ "$NVIDIA_ON" -eq 0 ] && has_strix_halo_gpu "$MESA_SELECT"; then
+  echo "note: this is AMD Strix Halo graphics (Radeon 8050S/8060S). VKD3D_STRIX_HALO_UMA=1 starts the game on a vkd3d-proton build that treats its memory as shared with the CPU (see docs/LINUX-UMA-MLFG.md); it is experimental and has not been run in the game. VKD3D_STRIX_HALO_UMA=0 hides this note." | tee -a "$LOG" >&2
+fi
+if [ -n "$USER_DSP_PASS" ]; then export LARP_DSP_PASS="$USER_DSP_PASS"; fi
+if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_GAIN"; fi
+if [ -n "$USER_DSP_PASS_MAX_IR" ]; then export LARP_DSP_PASS_MAX_IR="$USER_DSP_PASS_MAX_IR"; fi
+if [ -n "$USER_DSP_PHONE" ]; then export LARP_DSP_PHONE="$USER_DSP_PHONE"; fi
+if [ -n "$USER_DSP_LOG" ]; then export LARP_DSP_LOG="$USER_DSP_LOG"; fi
+if [ -n "$USER_NATIVE_MOUSE" ]; then export LARP_NATIVE_MOUSE="$USER_NATIVE_MOUSE"; fi
+if [ -n "$USER_MENU_MOUSE" ]; then export LARP_MENU_MOUSE="$USER_MENU_MOUSE"; fi
+if [ -n "$USER_MOUSE_SENS" ]; then export LARP_MOUSE_SENS="$USER_MOUSE_SENS"; fi
+if [ -n "$USER_MOUSE_INVERT_Y" ]; then export LARP_MOUSE_INVERT_Y="$USER_MOUSE_INVERT_Y"; fi
+if [ -n "$USER_WHEEL_SENS" ]; then export LARP_WHEEL_SENS="$USER_WHEEL_SENS"; fi
+if [ -n "$USER_VEHICLE_AUTO_CENTRE" ]; then export LARP_VEHICLE_AUTO_CENTRE="$USER_VEHICLE_AUTO_CENTRE"; fi
+if [ -n "$USER_PROMPTS" ]; then export LARP_PROMPTS="$USER_PROMPTS"; fi
+if [ -n "$USER_BINDINGS" ]; then
+  if [[ "$USER_BINDINGS" =~ ^[A-Za-z]:\\ ]]; then
+    export LARP_BINDINGS="$USER_BINDINGS"
+  else
+    BINDINGS_ABS="$(realpath -m "$USER_BINDINGS")"
+    LARP_BINDINGS="$(win_path "$BINDINGS_ABS")"; export LARP_BINDINGS
+  fi
+fi
+if [ -n "$USER_BINDINGS_ONLY" ]; then export LARP_BINDINGS_ONLY="$USER_BINDINGS_ONLY"; fi
+if [ -n "$USER_HDR" ]; then export LARP_HDR="$USER_HDR"; fi
+if [ -n "$USER_HDR_PEAK" ]; then export LARP_HDR_PEAK="$USER_HDR_PEAK"; fi
+if [ -n "$USER_HDR_PAPER_WHITE" ]; then export LARP_HDR_PAPER_WHITE="$USER_HDR_PAPER_WHITE"; fi
+if [ -n "$USER_HDR_UI_WHITE" ]; then export LARP_HDR_UI_WHITE="$USER_HDR_UI_WHITE"; fi
+if [ -n "$USER_HDR_TONEMAP" ]; then export LARP_HDR_TONEMAP="$USER_HDR_TONEMAP"; fi
+# DXVK reports an HDR display as one only with DXVK_HDR=1, and HDR=auto goes by what it
+# reports: set for HDR=on, and for auto on Wine's Wayland driver. Not for auto on X11, where
+# the window cannot present HDR and the title would be told HDR for nothing.
+case "${USER_HDR,,}" in
+  on|1|true) export DXVK_HDR="${DXVK_HDR:-1}" ;;
+  off|0|false) ;;
+  *) if [ "$WAYLAND_MODE" = "wayland" ]; then export DXVK_HDR="${DXVK_HDR:-1}"; fi ;;
+esac
+export LARP_DUALSENSE_ICONS="$USER_DUALSENSE_ICONS"
+if [ "$USER_DUALSENSE_ICONS" != "0" ]; then
+  if [ -n "$USER_DUALSENSE_ICONS_PATH" ]; then
+    if [ -d "$USER_DUALSENSE_ICONS_PATH" ]; then
+      ICONS_DIR="$(cd "$USER_DUALSENSE_ICONS_PATH" && pwd)"
+      LARP_DUALSENSE_ICONS_PATH="$(win_path "$ICONS_DIR")"; export LARP_DUALSENSE_ICONS_PATH
+    else
+      echo "warning: DUALSENSE_ICONS_PATH='$USER_DUALSENSE_ICONS_PATH' does not exist; keeping Xbox icons" >&2
+    fi
+  elif [ -d "$HERE/data/dualsense-icons" ]; then
+    LARP_DUALSENSE_ICONS_PATH="$(win_path "$HERE/data/dualsense-icons")"; export LARP_DUALSENSE_ICONS_PATH
+  fi
+fi
+
+TITLE_WIN="$(win_path "$GAME_DIR/game_scarlett_master.exe")"
+ARGS=(run "$TITLE_WIN" --execute --console "$CONSOLE")
+if [ "$OPT_STREAM_BUDGET" != "default" ]; then
+  ARGS+=(--stream-budget "$OPT_STREAM_BUDGET")
+fi
+ARGS+=(--)
+if [ "${INTRO:-0}" != "1" ]; then
+  ARGS+=(-skipToIIS)
+fi
+
+NETNS_MODE="host"
+LAUNCH_CMD=()
+if [ "$NO_NETNS" = "1" ]; then
+  NETNS_MODE="host (LARP_NO_NETNS=1)"
+elif command -v unshare >/dev/null 2>&1 && unshare -rn true 2>/dev/null; then
+  NETNS_MODE="isolated"
+  LAUNCH_CMD=(unshare -rn)
+  # Inside a separate network namespace udev's netlink socket cannot reach
+  # winebus/SDL; setting SDL_JOYSTICK_DISABLE_UDEV=1 makes SDL watch /dev/input
+  # directly so controllers plugged in or woken mid-game are still detected.
+  if [ "${SDL_JOYSTICK_DISABLE_UDEV:-1}" != "0" ]; then
+    export SDL_JOYSTICK_DISABLE_UDEV=1
+  else
+    unset SDL_JOYSTICK_DISABLE_UDEV
+  fi
+else
+  NETNS_MODE="host (unshare unavailable)"
+fi
+
+# Keep GameMode's D-Bus client on the host side of unshare -rn. Its
+# preload must not propagate into Wine's isolated child processes.
+if [ "${GAMEMODE:-0}" = 1 ] && [ "$NETNS_MODE" = isolated ]; then
+  RUNTIME_WRAPPERS=("${RUNTIME_WRAPPERS[@]:1}")
+  LAUNCH_CMD=(gamemoderun bash "$HERE/gamemode-session.sh" "${LAUNCH_CMD[@]}")
+fi
+
+if [ "$PROBE_MODE" = 1 ]; then
+  if [ ! -f "$BIN/larp-probe.exe" ]; then
+    echo "error: $BIN/larp-probe.exe not found; run bash tools/probe/build.sh" >&2
+    exit 1
+  fi
+  CONTROLLER_SDL_DLL="$(win_path "$BIN/SDL3.dll")"; export CONTROLLER_SDL_DLL
+  echo "Probe: ${PROBE_ARGS[*]:-help}; Proton=$(basename "$PROTON"); netns=$NETNS_MODE; log=$LOG" >&2
+  set +e
+  "${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "$WINE" "$BIN/larp-probe.exe" "${PROBE_ARGS[@]}" 2>&1 | tee -a "$LOG"
+  probe_rc=${PIPESTATUS[0]}
+  set -e
+  exit "$probe_rc"
+fi
+
+cd "$HERE"
+echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, licenses=${LICENSES:-none}, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS, fsr4_fg=$FSR4_FG_SHOWN)" | tee -a "$LOG"
+echo "Log: $LOG (symlink: $HERE/logs/play.log)"
+{
+  echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"
+  echo "[launcher] options_file=$OPTIONS_INI"
+  echo "[launcher] wrappers=${RUNTIME_WRAPPERS[*]:-none}"
+  echo "[launcher] gamemode=${GAMEMODE:-0} (host session when netns=isolated)"
+  echo "[launcher] mesa_icd=${VK_DRIVER_FILES:-system default}"
+  echo "[launcher] vkd3d_source=$VKD3D_DIR"
+  echo "[launcher] proton=$PROTON"
+  echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET licenses=${LICENSES:-none} owned_durables=$OPT_OWNED_DURABLES"
+  echo "[launcher] vkd3d-proton=$VKD3D_PROTON_USED"
+  echo "[launcher] dxgi=$DXGI_SRC"
+  echo "[launcher] display=$WAYLAND_MODE hdr=${USER_HDR:-auto} peak=${USER_HDR_PEAK:-1000} paper_white=${USER_HDR_PAPER_WHITE:-203} tonemap=${USER_HDR_TONEMAP:-title} DXVK_HDR=${DXVK_HDR:-unset}"
+  echo "[launcher] libvkd3d=${VKD3D_SRC:-none}"
+  echo "[launcher] nvidia=$NVIDIA_ON ($NVIDIA_WHY) ngx=${NVIDIA_NGX_DIR:-none} nvapi=${NVAPI_DIR:-none}"
+  echo "[launcher] WINEDLLPATH=${WINEDLLPATH:-unset}"
+} >> "$LOG"
+
+LAUNCH_LOG_LINE="$(wc -l < "$LOG")"
+START_TS="$(date +%s)"
+
+set +e
+"${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "$WINE" "$EXE_PATH" "${ARGS[@]}" >> "$LOG" 2>&1
+rc=$?
+set -e
+
+ELAPSED="$(( $(date +%s) - START_TS ))"
+if [ "$rc" -ne 0 ]; then
+  RUN_LOG="$(tail -n +"$((LAUNCH_LOG_LINE + 1))" -- "$LOG" || true)"
+  RUN_LINE_COUNT="$(printf '%s\n' "$RUN_LOG" | wc -l)"
+  {
+    echo ""
+    echo "================================================================"
+    echo "ERROR: larp.exe exited with code $rc after ${ELAPSED}s"
+    echo "Proton: $(basename "$PROTON") | NetNS: $NETNS_MODE | Wave32: $WAVE32_SHOWN"
+    echo "----------------------------------------------------------------"
+    if [ -z "$RUN_LOG" ]; then
+      echo "(no output captured from larp.exe)"
+    elif [ "$RUN_LINE_COUNT" -le 20 ]; then
+      printf '%s\n' "$RUN_LOG"
+    else
+      ERR_LINES="$(printf '%s\n' "$RUN_LOG" | grep -E -i 'err:module:|err:seh:|err:vulkan:|err:ntdll:|err:winediag:|ERROR|FATAL|panic|status c000|not found|failed to|cannot open' | tail -n 10 || true)"
+      if [ -n "$ERR_LINES" ]; then
+        echo "Key error lines:"
+        printf '%s\n' "$ERR_LINES"
+        echo "----------------------------------------------------------------"
+      fi
+      echo "Last 12 lines of log:"
+      printf '%s\n' "$RUN_LOG" | tail -n 12
+    fi
+    if grep -qE 'c0000135|import_dll' <<< "$RUN_LOG"; then
+      echo "----------------------------------------------------------------"
+      echo "Hint: Missing Windows DLL (0xc0000135). See import_dll lines above."
+    elif [ "$NETNS_MODE" = "isolated" ] && [ "$ELAPSED" -lt 10 ] && ! grep -qE '^(larp|build)[[:space:]]' <<< "$RUN_LOG"; then
+      # larp.exe prints its "build" line first: without one, Wine did not get it running,
+      # which the namespace can cause. A crash after that line is not the namespace's.
+      echo "----------------------------------------------------------------"
+      echo "Hint: larp.exe did not start. If Wine fails inside the network namespace here, run LARP_NO_NETNS=1 ./launch-linux.sh once to check. That turns the launcher's network isolation off, so do not keep it set."
+    fi
+    echo "Full log: $LOG"
+    echo "================================================================"
+  } >&2
+fi
+
+exit "$rc"

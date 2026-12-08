@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Launcher configuration regression tests. No Wine or game is started."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+class OptionsTests(unittest.TestCase):
+    def run_options(self, content, env=None):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='options-test-') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text(content.replace('__MARKER__', str(Path(folder)/'should-not-exist')))
+            marker=Path(folder)/'should-not-exist'
+            context={'PATH':os.environ['PATH'],'HOME':os.environ['HOME'],'LANG':'C.UTF-8'}
+            context.update(env or {})
+            command='source "$1/launcher-options.sh"; HERE="$1"; larp_read_options "$2"; larp_validate_options; larp_print_options'
+            result=subprocess.run(['bash','-euo','pipefail','-c',command,'test',str(ROOT),str(cfg)],env=context,text=True,capture_output=True)
+            return result, marker.exists()
+    def test_console_case_paths_and_flags_preserved(self):
+        r,_=self.run_options('console=Series-S\nproton="/Games/Proton - Experimental"\nRADV_PERFTEST=cswave32,sam\nVKD3D_CONFIG=dxr11,no_descriptor_heap\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        for expected in ['CONSOLE=series-s','PROTON=/Games/Proton - Experimental','RADV_PERFTEST=cswave32,sam','VKD3D_CONFIG=dxr11,no_descriptor_heap']:self.assertIn(expected,r.stdout)
+    def test_environment_has_priority(self):
+        r,_=self.run_options('console=series-s\nframe_rate=30\n',{'CONSOLE':'series-x','FRAME_RATE':'40'})
+        self.assertEqual(r.returncode,0,r.stderr);self.assertIn('CONSOLE=series-x',r.stdout);self.assertIn('FRAME_RATE=40',r.stdout)
+    def test_owned_durables_environment_aliases_override_ini(self):
+        for env,expected in [({'OWNED_DURABLES':'none'},'none'),({'LARP_OWNED_DURABLES':'none'},'none'),({'LARP_OWNED':'none'},'none'),
+                             ({'LARP_OWNED_DURABLES':'def456'},'DEF456'),({'LARP_OWNED':'def456'},'DEF456'),
+                             ({'OWNED_DURABLES':'AAA1','LARP_OWNED_DURABLES':'BBB2','LARP_OWNED':'CCC3'},'AAA1'),
+                             ({'LARP_OWNED_DURABLES':'BBB2','LARP_OWNED':'CCC3'},'BBB2'),
+                             ({'OWNED_DURABLES':'','LARP_OWNED_DURABLES':'BBB2','LARP_OWNED':'CCC3'},'none'),
+                             ({'LARP_OWNED_DURABLES':'','LARP_OWNED':'CCC3'},'none'),
+                             ({'LARP_OWNED':''},'none'),({},'ABC123')]:
+            with self.subTest(env=env):
+                r,_=self.run_options('owned_durables = ABC123\n',env)
+                self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'OWNED_DURABLES={expected}\n',r.stdout)
+        for env,expected in [({'LARP_OWNED':'def456'},'DEF456,9PN4LLBR8RCH'),
+                             ({'LARP_OWNED_DURABLES':'','LARP_OWNED':'def456'},'9PN4LLBR8RCH')]:
+            with self.subTest(licenses_with_env=env):
+                r,_=self.run_options('owned_durables = ABC123\nlicenses = ultimate\n',env)
+                self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'OWNED_DURABLES={expected}\n',r.stdout)
+        # Direct larp_validate_options calls (without larp_read_options) preserve presence precedence.
+        for env,expected in [({'LARP_OWNED':'abc123'},'ABC123'),({'LARP_OWNED_DURABLES':'','LARP_OWNED':'abc123'},'none')]:
+            with self.subTest(direct_validate=env):
+                script='source "$1/launcher-options.sh"; HERE="$1"; larp_validate_options; printf "%s\n" "$OPT_OWNED_DURABLES"'
+                r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME'],**env},capture_output=True,text=True)
+                self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,f'{expected}\n')
+    def test_owned_durables_alias_through_launch_linux_check_config(self):
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text('owned_durables = ABC123\n')
+            for name in ['LARP_OWNED_DURABLES','LARP_OWNED']:
+                with self.subTest(name=name):
+                    r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),'--check-config'],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME'],name:'none'},capture_output=True,text=True)
+                    self.assertEqual(r.returncode,0,r.stderr);self.assertIn('OWNED_DURABLES=none\n',r.stdout)
+    def test_invalid_values_are_rejected(self):
+        for text in ['console=ps5','frame_rate=45','gamemode=perhaps','unknown_option=1','[unexpected]\nconsole=series-x','stream_budget=-1','FSR4_MODEL=bad']:
+            with self.subTest(text=text):
+                r,_=self.run_options(text+'\n');self.assertNotEqual(r.returncode,0)
+    def test_sections_comments_quotes_and_equals(self):
+        r,_=self.run_options('[launcher]\nconsole=series-x ; note\n[mesa]\nRADV_DEBUG="A;B#C" # note\n[environment]\nMANGOHUD_CONFIG=toggle_hud=Shift_R+F12\n')
+        self.assertEqual(r.returncode,0,r.stderr);self.assertIn('RADV_DEBUG=A;B#C',r.stdout);self.assertIn('MANGOHUD_CONFIG=toggle_hud=Shift_R+F12',r.stdout)
+    def test_duplicate_keys_and_unmatched_quotes_are_rejected(self):
+        for text in ['console=series-x\nCONSOLE=series-s\n','proton="unterminated\n']:
+            r,_=self.run_options(text);self.assertNotEqual(r.returncode,0)
+    def test_values_are_not_executed(self):
+        r,exists=self.run_options('RADV_DEBUG=$(touch __MARKER__)\n')
+        self.assertEqual(r.returncode,0,r.stderr);self.assertIn('RADV_DEBUG=$(touch ',r.stdout);self.assertFalse(exists)
+    def test_boolean_names_and_model_alias(self):
+        r,_=self.run_options('gamemode=yes\nmangohud=off\nfsr4_model=INT8_LITE\nmlfg_upgrade=true\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        for expected in ['GAMEMODE=1','MANGOHUD=0','FSR4_MODEL=int8_lite','MLFG_UPGRADE=1']:self.assertIn(expected,r.stdout)
+    def test_no_frame_cap_is_forced_when_omitted(self):
+        r,_=self.run_options('console=series-x\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn('FRAME_RATE=(game settings)',r.stdout)
+
+    def test_empty_configuration_and_first_comment(self):
+        r,_=self.run_options('');self.assertEqual(r.returncode,0,r.stderr)
+        r,_=self.run_options('RADV_DEBUG=one # first ; later\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn('RADV_DEBUG=one\n',r.stdout)
+    def test_disallowed_environment_namespace(self):
+        r,_=self.run_options('LD_PRELOAD=/unknown.so\n');self.assertNotEqual(r.returncode,0)
+    def test_cli_overrides_ini_before_any_wine_start(self):
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text('game_dir=/ini\nconsole=series-s\n')
+            r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),'--game-dir','/cli','--check-config'],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertIn('GAME_DIR=/cli',r.stdout);self.assertIn('CONSOLE=series-s',r.stdout)
+
+    def test_vkd3d_and_fsr_sections(self):
+        r,_=self.run_options('[vkd3d]\nVKD3D_FORCE_WAVE32=1\n[fsr]\nFSR4_MODEL=int8_lite\n')
+        self.assertEqual(r.returncode,0,r.stderr);self.assertIn('VKD3D_FORCE_WAVE32=1',r.stdout)
+
+    def test_dualsense_icons_has_three_states(self):
+        for given, shown in [('auto','auto'),('Auto','auto'),('1','1'),('off','0')]:
+            with self.subTest(given=given):
+                r,_=self.run_options(f'dualsense_icons={given}\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'DUALSENSE_ICONS={shown}\n',r.stdout)
+                r,_=self.run_options('dualsense_icons=0\n',{'DUALSENSE_ICONS':given});self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'DUALSENSE_ICONS={shown}\n',r.stdout)
+        r,_=self.run_options('dualsense_icons=sometimes\n');self.assertNotEqual(r.returncode,0);self.assertIn('auto, 0 or 1',r.stderr)
+
+    def test_paths_are_checked_without_reading_options(self):
+        script='source "$1/launcher-options.sh"; HERE="$1"; GAME_DIR=rel/game; larp_validate_options; printf "%s\n" "$GAME_DIR"'
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,f'{folder}/rel/game\n')
+    def test_relative_paths_follow_their_source(self):
+        # From options.ini: relative to the launcher's folder. From the command line or the
+        # environment: relative to the folder the launcher was started in.
+        clean={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text('game_dir=ini-game\nlarp_exe=bin/other.exe\nvkd3d_dir=ini-vkd3d\n')
+            launch=['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),'--check-config']
+            r=subprocess.run(launch,env=clean,cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr)
+            for expected in [f'GAME_DIR={ROOT}/ini-game\n',f'LARP_EXE={ROOT}/bin/other.exe\n',f'VKD3D_DIR={ROOT}/ini-vkd3d\n']:self.assertIn(expected,r.stdout)
+            r=subprocess.run(launch+['--game-dir','./cli-game'],env=clean,cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'GAME_DIR={folder}/./cli-game\n',r.stdout)
+            r=subprocess.run(launch,env={**clean,'GAME_DIR':'env-game','LARP_EXE':'env.exe','VKD3D_DIR':'env-vkd3d'},cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr)
+            for expected in [f'GAME_DIR={folder}/env-game\n',f'LARP_EXE={folder}/env.exe\n',f'VKD3D_DIR={folder}/env-vkd3d\n']:self.assertIn(expected,r.stdout)
+            r=subprocess.run(launch,env={**clean,'GAME_DIR':'/abs/game','PROTON':'~/proton'},cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertIn('GAME_DIR=/abs/game\n',r.stdout);self.assertIn(f'PROTON={os.environ["HOME"]}/proton\n',r.stdout)
+
+    def test_fsr4_fg_is_read_from_options_ini(self):
+        clean={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            for text, env, args, shown in [('fsr4_fg=1\n',{},[],'1'),('fsr4_fg=TRUE\n',{},[],'1'),('fsr4_fg=1\n',{'FSR4_FG':'0'},[],'0'),('fsr4_fg=0\n',{},['--fsr4-fg'],'1')]:
+                with self.subTest(text=text,env=env,args=args):
+                    cfg=Path(folder)/'options.ini';cfg.write_text(text)
+                    r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),'--check-config']+args,env={**clean,**env},capture_output=True,text=True)
+                    self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'FSR4_FG={shown}\n',r.stdout)
+        r,_=self.run_options('fsr4_fg=maybe\n');self.assertNotEqual(r.returncode,0)
+
+    def test_explicit_missing_options_is_an_error(self):
+        r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options','/nonexistent-larp-test/options.ini','--check-config'],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},capture_output=True,text=True)
+        self.assertNotEqual(r.returncode,0)
+
+    def test_runtime_wrappers_preserve_arguments(self):
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            for name in ['gamemoderun','mangohud']:
+                p=Path(folder)/name;p.write_text('#!/bin/bash\nprintf "%s\\n" '+name+'\nexec "$@"\n');p.chmod(0o755)
+            script='source "$1/launcher-options.sh"; GAMEMODE=1; MANGOHUD=1; larp_runtime_wrappers; "${RUNTIME_WRAPPERS[@]}" /usr/bin/printf "ARG:<%s>\\n" "with spaces"'
+            r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':folder,'HOME':os.environ['HOME']},capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,'gamemoderun\nmangohud\nARG:<with spaces>\n')
+    def test_missing_runtime_wrapper_fails(self):
+        script='source "$1/launcher-options.sh"; GAMEMODE=1; MANGOHUD=0; larp_runtime_wrappers'
+        r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)
+        self.assertNotEqual(r.returncode,0);self.assertIn('requires gamemoderun',r.stderr)
+    def test_transfer_stats_survives_launcher_environment_cleanup(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
+        end = source.index('if [ -n "$USER_DLSS_PATH" ]', start)
+        cleanup = source[start:end]
+        script = 'win_path() { printf "%s" "$1"; }; HERE=/example; ' + cleanup + '\nprintf "TRANSFER=<%s> OTHER=<%s>\n" "${LARP_TRANSFER_STATS-unset}" "${LARP_OTHER-unset}"'
+        for value in ('1', '0', None):
+            with self.subTest(value=value):
+                env = {'PATH': os.environ['PATH'], 'LARP_OTHER': 'kept'}
+                if value is not None:
+                    env['LARP_TRANSFER_STATS'] = value
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), f'TRANSFER=<{value if value is not None else "unset"}> OTHER=<kept>')
+
+    def test_streamline_dir_survives_launcher_environment_cleanup(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
+        end = source.index('if [ -n "$USER_SDL_PATH" ]', start)
+        script = 'win_path() { printf "Z:%s" "$1"; }; HERE=/example; BIN=/example/bin; ' + source[start:end] + '\nprintf "<%s>\n" "${LARP_STREAMLINE_DIR-unset}"'
+        for value, shown in (('/opt/streamline', 'Z:/opt/streamline'), (None, 'unset')):
+            with self.subTest(value=value):
+                env = {'PATH': os.environ['PATH']}
+                if value is not None:
+                    env['LARP_STREAMLINE_DIR'] = value
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), f'<{shown}>')
+    def test_unknown_larp_overrides_pass_through_and_launcher_values_win(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
+        end = source.index('if [ -n "$USER_SONY_PAD" ]', start)
+        check_child = (
+            "bash -c 'for v in LARP_LOG LARP_D3D12_DEBUG LARP_CACHE_DIR LARP_FRAME_RATE "
+            "LARP_OWNED_DURABLES LARP_DLSS_PATH LARP_FSR_PATH LARP_RESOLUTION LARP_RELAUNCHED_FROM; "
+            "do printf \"%s=<%s>\\n\" \"$v\" \"${!v-unset}\"; done'"
+        )
+        script = ('win_path() { printf "Z:%s" "$1"; }; HERE=/example; BIN=/nonexistent; OPT_FRAME_RATE=; OPT_OWNED_DURABLES=none; '
+                  + source[start:end]
+                  + '\n' + check_child)
+        env = {'PATH': os.environ['PATH'], 'LARP_LOG': 'debug', 'LARP_D3D12_DEBUG': '1', 'LARP_CACHE_DIR': 'C:\\stale',
+               'LARP_FRAME_RATE': '30', 'LARP_OWNED_DURABLES': 'STALE1', 'LARP_DLSS_PATH': '/opt/dlss',
+               'LARP_FSR_PATH': '', 'LARP_RELAUNCHED_FROM': '1234', 'RESOLUTION': '2560x1440', 'LARP_RESOLUTION': '1280x720'}
+        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'LARP_LOG=<debug>\nLARP_D3D12_DEBUG=<1>\nLARP_CACHE_DIR=<Z:/example/cache>\n'
+                         'LARP_FRAME_RATE=<unset>\nLARP_OWNED_DURABLES=<none>\nLARP_DLSS_PATH=<Z:/opt/dlss>\n'
+                         'LARP_FSR_PATH=<unset>\nLARP_RESOLUTION=<2560x1440>\nLARP_RELAUNCHED_FROM=<unset>\n')
+
+    def test_streamline_dir_option(self):
+        r,_=self.run_options('streamline_dir=bin/sl\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'LARP_STREAMLINE_DIR={ROOT}/bin/sl\n',r.stdout)
+
+    def test_strix_halo_uma_chooses_its_dll_folder(self):
+        for text, env, shown in [('VKD3D_STRIX_HALO_UMA=1\n',{},f'{ROOT}/vkd3d-proton-strix-halo'),('VKD3D_STRIX_HALO_UMA=true\n',{},f'{ROOT}/vkd3d-proton-strix-halo'),
+                                 ('VKD3D_STRIX_HALO_UMA=0\n',{},f'{ROOT}/vkd3d-proton'),('VKD3D_STRIX_HALO_UMA=1\n',{'VKD3D_STRIX_HALO_UMA':'0'},f'{ROOT}/vkd3d-proton'),('VKD3D_STRIX_HALO_UMA=1\nvkd3d_dir=./vkd3d-proton\n',{},f'{ROOT}/vkd3d-proton-strix-halo'),('',{},f'{ROOT}/vkd3d-proton'),('',{'VKD3D_STRIX_HALO_UMA':'1'},f'{ROOT}/vkd3d-proton-strix-halo'),
+                                 ('VKD3D_STRIX_HALO_UMA=1\nvkd3d_dir=/own/build\n',{},'/own/build'),('VKD3D_STRIX_HALO_UMA=1\nvkd3d_dir=vkd3d-proton\n',{},f'{ROOT}/vkd3d-proton-strix-halo'),('VKD3D_STRIX_HALO_UMA=1\nvkd3d_dir=vkd3d-proton/\n',{},f'{ROOT}/vkd3d-proton-strix-halo'),('VKD3D_STRIX_HALO_UMA=1\n',{'VKD3D_DIR':f'{ROOT}/./vkd3d-proton//'},f'{ROOT}/vkd3d-proton-strix-halo'),('VKD3D_STRIX_HALO_UMA=0\nvkd3d_dir=vkd3d-proton/\n',{},f'{ROOT}/vkd3d-proton/'),('VKD3D_STRIX_HALO_UMA=1\n',{'VKD3D_DIR':'proton'},'proton')]:
+            with self.subTest(text=text,env=env):
+                r,_=self.run_options(text,env);self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'VKD3D_DIR={shown}\n',r.stdout)
+        r,_=self.run_options('VKD3D_STRIX_HALO_UMA=maybe\n');self.assertNotEqual(r.returncode,0)
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='options-test-') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text('VKD3D_STRIX_HALO_UMA=true\n')
+            command='source "$1/launcher-options.sh"; HERE="$1"; larp_read_options "$2"; larp_validate_options; bash -c \'printf %s "${VKD3D_STRIX_HALO_UMA-unset}"\''
+            r=subprocess.run(['bash','-euo','pipefail','-c',command,'test',str(ROOT),str(cfg)],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},text=True,capture_output=True)
+            self.assertEqual((r.returncode,r.stdout),(0,'1'),r.stderr)
+    def test_strix_halo_graphics_are_told_by_device_id(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        functions = source[source.index('is_strix_halo_device() {'):source.index('proton_has_wine() {')]
+        script = functions + '\nfor s in 1002:1586 1002:1586! 1002:73bf 10de:1586; do if has_strix_halo_gpu "$s"; then printf "%s yes\\n" "$s"; else printf "%s no\\n" "$s"; fi; done'
+        r = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env={'PATH': os.environ['PATH']}, text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertEqual(r.stdout, '1002:1586 yes\n1002:1586! yes\n1002:73bf no\n10de:1586 no\n')
+
+    def test_disabled_wrappers_need_no_helpers(self):
+        script='source "$1/launcher-options.sh"; GAMEMODE=0; MANGOHUD=0; larp_runtime_wrappers; printf "%s" "${#RUNTIME_WRAPPERS[@]}"'
+        r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)
+        self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,'0')
+
+if __name__=='__main__': unittest.main()

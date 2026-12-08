@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+LARP_DLC_ULTIMATE_ID=9PN4LLBR8RCH
+LARP_DLC_VICE_CITY_ID=9PLVSSH8849X
+
+# Friendly names for the two durable add-ons the F10 DLC page and
+# `options.ini` `licenses` know, as their Xbox Store IDs.
+normalize_licenses() {
+  local LC_ALL=C
+  local raw="$1"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  local low="${raw,,}"
+  case "$low" in
+    ""|none|off|false|0)
+      printf 'none'
+      return 0
+      ;;
+  esac
+  local words="${raw//[,[:space:]]/ }"
+  local -a tokens=()
+  read -r -a tokens <<< "$words"
+  if [ "${#tokens[@]}" -eq 0 ]; then
+    return 1
+  fi
+  local out="" tok name id
+  for tok in "${tokens[@]}"; do
+    name="${tok,,}"
+    case "$name" in
+      ultimate|ultimate_edition|ultimate-edition|ultimate_upgrade|ultimate-upgrade|upgrade)
+        id=$LARP_DLC_ULTIMATE_ID
+        ;;
+      vice|vice_city|vice-city|vicecity|vice_city_pack|vice-city-pack|vintage_vice_city|vintage-vice-city|vintage_vice_city_pack|vintage-vice-city-pack)
+        id=$LARP_DLC_VICE_CITY_ID
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+    case ",$out," in
+      *",$id,"*) ;;
+      *) out="${out:+$out,}$id" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+normalize_owned_durables() {
+  local LC_ALL=C
+  local raw="$1"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  local low="${raw,,}"
+  case "$low" in
+    ""|none|off|false|0)
+      printf 'none'
+      return 0
+      ;;
+  esac
+  local words="${raw//[,[:space:]]/ }"
+  local -a tokens=()
+  read -r -a tokens <<< "$words"
+  if [ "${#tokens[@]}" -eq 0 ]; then
+    return 1
+  fi
+  local out="" tok up
+  for tok in "${tokens[@]}"; do
+    if ! [[ "$tok" =~ ^[A-Za-z0-9]+$ ]]; then
+      return 1
+    fi
+    up="${tok^^}"
+    case ",$out," in
+      *",$up,"*) ;;
+      *) out="${out:+$out,}$up" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+
+#!/usr/bin/env bash
+# options.ini parsing for launch-linux.sh. Values are data, never shell code.
+# The options whose value came from options.ini (larp_read_options fills it).
+declare -gA LARP_INI_VALUES=()
+larp_option_error() { printf 'error: %s\n' "$*" >&2; return 1; }
+larp_trim() {
+  REPLY="${1#"${1%%[![:space:]]*}"}"
+  REPLY="${REPLY%"${REPLY##*[![:space:]]}"}"
+}
+larp_option_target() {
+  local key=${1^^}
+  case "$key" in
+    LARP_FRAME_RATE) REPLY=FRAME_RATE ;;
+    OWNED_DURABLES|LARP_OWNED_DURABLES|LARP_OWNED) REPLY=OWNED_DURABLES ;;
+    LICENSES|LARP_LICENSES) REPLY=LICENSES ;;
+    PERF_OVERLAY|LARP_PERF_OVERLAY) REPLY=LARP_PERF_OVERLAY ;;
+    LARP_TRANSFER_STATS) REPLY=LARP_TRANSFER_STATS ;;
+    GAME_DIR|PROTON|CONSOLE|FRAME_RATE|STREAM_BUDGET|INTRO|D3DCOMPILER_47|LARP_EXE|WINEDEBUG|WINEFSYNC|WINEDLLOVERRIDES|WINEDLLPATH|FSR_WATERMARK|FSR_FG_WATERMARK|MLFG_UPGRADE|LOW_LATENCY_LAYER|ENABLE_VKBASALT|MANGOHUD|MANGOHUD_CONFIG|MANGOHUD_CONFIGFILE) REPLY=$key ;;
+    GAMEMODE|GAMEMODERUN) REPLY=GAMEMODE ;;
+    MESA_ICD) REPLY=VK_DRIVER_FILES ;;
+    VK_DRIVER_FILES|VK_ICD_FILENAMES|VK_LAYER_PATH|VK_INSTANCE_LAYERS|VK_LOADER_DEBUG|VKD3D_DIR) REPLY=$key ;;
+    NO_NETNS|LARP_NO_NETNS) REPLY=LARP_NO_NETNS ;;
+    SDL_PATH|LARP_SDL_PATH) REPLY=LARP_SDL_PATH ;;
+    FSR_PATH|LARP_FSR_PATH) REPLY=LARP_FSR_PATH ;;
+    DLSS_PATH|LARP_DLSS_PATH) REPLY=LARP_DLSS_PATH ;;
+    STREAMLINE_DIR|LARP_STREAMLINE_DIR) REPLY=LARP_STREAMLINE_DIR ;;
+    SHADER_OPT|MESH_EDGE_FLAGS|SONY_PAD|DUALSENSE_RUMBLE|HAPTICS_GAIN_DB|HAPTICS_LOG|PAD_EFFECTS_LOG|DUALSENSE_ICONS|DUALSENSE_ICONS_PATH|PHONE_PHOTO_BACK|DSP_PASS|DSP_PASS_GAIN|DSP_PASS_MAX_IR|DSP_PHONE|DSP_LOG) REPLY=$key ;;
+    *)
+      if [[ $key =~ ^(MESA|RADV|ACO|VKD3D|DXVK|DXIL_SPIRV|FSR4|PROTON_FSR4|LOW_LATENCY_LAYER|SDL)_[A-Z0-9_]+$ ]]; then REPLY=$key
+      else larp_option_error "unknown option '$1'"; return 1; fi ;;
+  esac
+}
+larp_option_value() {
+  local raw=$1 double='^"([^"]*)"([[:space:]]*([#;].*)?)$' single="^'([^']*)'([[:space:]]*([#;].*)?)$"
+  larp_trim "$raw"; raw=$REPLY
+  if [[ $raw == \"* ]]; then
+    [[ $raw =~ $double ]] || { larp_option_error 'malformed double-quoted value'; return 1; }
+    REPLY=${BASH_REMATCH[1]}
+  elif [[ $raw == \'* ]]; then
+    [[ $raw =~ $single ]] || { larp_option_error 'malformed single-quoted value'; return 1; }
+    REPLY=${BASH_REMATCH[1]}
+  else
+    # A comment starts after whitespace. # or ; inside quotes are literal.
+    local i ch
+    for ((i=0; i<${#raw}; i++)); do
+      ch=${raw:i:1}
+      if [[ $ch == \# || $ch == \; ]] && { (( i == 0 )) || [[ ${raw:i-1:1} == [[:space:]] ]]; }; then raw=${raw:0:i}; break; fi
+    done
+    larp_trim "$raw"
+  fi
+}
+larp_read_options() {
+  local file=$1 line key value target section=launcher number=0
+  declare -gA LARP_CONFIG_KEYS=() LARP_INI_VALUES=()
+  if [[ ! -v FRAME_RATE && -v LARP_FRAME_RATE ]]; then export FRAME_RATE="$LARP_FRAME_RATE"; fi
+  if [[ ! -v LICENSES && -v LARP_LICENSES ]]; then export LICENSES="$LARP_LICENSES"; fi
+  # Same order as the game reads them: LARP_OWNED_DURABLES, then the upstream LARP_OWNED.
+  if [[ ! -v OWNED_DURABLES ]]; then
+    if [[ -v LARP_OWNED_DURABLES ]]; then export OWNED_DURABLES="$LARP_OWNED_DURABLES"
+    elif [[ -v LARP_OWNED ]]; then export OWNED_DURABLES="$LARP_OWNED"; fi
+  fi
+  [[ -f $file ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    number=$((number+1)); line=${line%$'\r'}
+    (( number != 1 )) || line=${line#$'\xef\xbb\xbf'}
+    larp_trim "$line"; line=$REPLY
+    [[ -n $line && $line != \#* && $line != \;* ]] || continue
+    if [[ $line == \[* ]]; then
+      [[ $line =~ ^\[([a-zA-Z0-9_]+)\]([[:space:]]*([#\;].*)?)$ ]] || { larp_option_error "$file:$number: invalid section"; return 1; }
+      section=${BASH_REMATCH[1],,}
+      case "$section" in launcher|environment|mesa|proton|vkd3d|fsr|controller|overlay|gamemode) ;; *) larp_option_error "$file:$number: unknown section '$section'"; return 1;; esac
+      continue
+    fi
+    [[ $line == *=* ]] || { larp_option_error "$file:$number: expected key=value"; return 1; }
+    larp_trim "${line%%=*}"; key=$REPLY
+    [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { larp_option_error "$file:$number: invalid key '$key'"; return 1; }
+    larp_option_target "$key" || return 1; target=$REPLY
+    [[ ! -v LARP_CONFIG_KEYS[$target] ]] || { larp_option_error "$file:$number: duplicate option '$key'"; return 1; }
+    LARP_CONFIG_KEYS[$target]=$number
+    larp_option_value "${line#*=}" || { larp_option_error "$file:$number: invalid value for '$key'"; return 1; }; value=$REPLY
+    # Empty entries leave the default. External environment values take priority.
+    [[ -n $value ]] || continue
+    if [[ ! -v $target ]]; then export "$target=$value"; LARP_INI_VALUES[$target]=1; fi
+  done < "$file"
+}
+larp_validate_options() {
+  local variable value
+  CONSOLE=${CONSOLE:-series-x}; CONSOLE=${CONSOLE,,}
+  case "$CONSOLE" in series-x|series-s) ;; *) larp_option_error 'console must be series-x or series-s'; return 1;; esac
+  case "${FRAME_RATE:-}" in ''|30|40|60) ;; *) larp_option_error 'frame_rate must be 30, 40 or 60 (or unset)'; return 1;; esac
+  STREAM_BUDGET=${STREAM_BUDGET:-default}
+  [[ $STREAM_BUDGET == default || $STREAM_BUDGET =~ ^[1-9][0-9]{0,6}$ ]] || { larp_option_error 'stream_budget must be default or a positive MB count'; return 1; }
+  for variable in GAMEMODE MANGOHUD INTRO FSR4_FG LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 VKD3D_STRIX_HALO_UMA WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
+    value=${!variable-}; [[ -n $value ]] || continue
+    case "${value,,}" in 1|true|yes|on) printf -v "$variable" '%s' 1;; 0|false|no|off) printf -v "$variable" '%s' 0;; *) larp_option_error "$variable must be 0 or 1 (or true/false)"; return 1;; esac
+    export "${variable?}"
+  done
+  # Three states: auto swaps the prompts with the pad in use, 1 and 0 force them on or off.
+  if [[ -n ${DUALSENSE_ICONS-} ]]; then
+    case "${DUALSENSE_ICONS,,}" in
+      auto) DUALSENSE_ICONS=auto;; 1|true|yes|on) DUALSENSE_ICONS=1;; 0|false|no|off) DUALSENSE_ICONS=0;;
+      *) larp_option_error 'DUALSENSE_ICONS must be auto, 0 or 1 (or true/false)'; return 1;;
+    esac
+    export DUALSENSE_ICONS
+  fi
+  for variable in FSR4_MODEL PROTON_FSR4_MODEL; do
+    value=${!variable-}; [[ -n $value ]] || continue; value=${value,,}
+    case "$value" in fp8|int8|int8_lite|int8_rdna2) printf -v "$variable" '%s' "$value"; export "${variable?}";; *) larp_option_error "$variable must be fp8, int8, int8_lite or int8_rdna2"; return 1;; esac
+  done
+  # Match xstore.rs presence precedence even if larp_validate_options is called directly.
+  local raw_owned="${OWNED_DURABLES-${LARP_OWNED_DURABLES-${LARP_OWNED-none}}}"
+  # larp_read_options has copied LARP_LICENSES into LICENSES when only it was set.
+  local raw_licenses="${LICENSES:-none}"
+  local license_ids
+  if license_ids="$(normalize_licenses "$raw_licenses")"; then :
+  else
+    larp_option_error 'licenses must be none or a comma-separated list of: ultimate, vice_city'
+    return 1
+  fi
+  # Each list is checked on its own (so `none`, `0`, `,,,` mean the same with
+  # or without the other), then the two are merged without duplicates.
+  local owned_ids
+  if owned_ids="$(normalize_owned_durables "$raw_owned")"; then :
+  else larp_option_error 'owned_durables must be none or alphanumeric Store IDs'; return 1; fi
+  local combined_owned=none
+  [[ $owned_ids == none ]] || combined_owned="$owned_ids"
+  if [[ $license_ids != none ]]; then
+    if [[ $combined_owned == none ]]; then combined_owned="$license_ids"
+    else combined_owned="$combined_owned,$license_ids"; fi
+  fi
+  # shellcheck disable=SC2034 # Consumed by the sourcing launcher.
+  OPT_OWNED_DURABLES="$(normalize_owned_durables "$combined_owned")"
+  # Expand paths only as data. $HOME, $() and backticks are never evaluated. A relative path
+  # from options.ini is relative to the launcher's folder; one from the command line or the
+  # environment is relative to the folder the launcher was started in, as a shell reads it.
+  local base
+  for variable in GAME_DIR PROTON D3DCOMPILER_47 LARP_EXE SDL_PATH LARP_SDL_PATH LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR DUALSENSE_ICONS_PATH; do
+    value=${!variable-}; [[ -n $value ]] || continue
+    if [[ -v LARP_INI_VALUES[$variable] ]]; then base=$HERE; else base=$PWD; fi
+    if [[ $value == \~/* ]]; then value=$HOME/${value:2};
+    elif [[ $value != /* && ! $value =~ ^[A-Za-z]: ]]; then value=$base/$value; fi
+    printf -v "$variable" '%s' "$value"; export "${variable?}"
+  done
+  if [[ -n ${VKD3D_DIR:-} && $VKD3D_DIR != proton && $VKD3D_DIR != /* ]]; then
+    if [[ -v LARP_INI_VALUES[VKD3D_DIR] ]]; then base=$HERE; else base=$PWD; fi
+    if [[ $VKD3D_DIR == \~/* ]]; then VKD3D_DIR=$HOME/${VKD3D_DIR:2}; else VKD3D_DIR=$base/$VKD3D_DIR; fi
+  fi
+  # The Strix Halo UMA opt-in needs the DLLs built with its patch: they take the place of
+  # the usual pair, which is built without it, however that folder is named (options.ini.example
+  # names it). Another folder chosen with vkd3d_dir or VKD3D_DIR is left alone: a build of
+  # the user's own.
+  if [[ ${VKD3D_STRIX_HALO_UMA:-0} == 1 ]]; then
+    value=${VKD3D_DIR:-}; while [[ $value == */ && $value != / ]]; do value=${value%/}; done
+    if [[ -z $value || $value == "$HERE/vkd3d-proton" || $value -ef $HERE/vkd3d-proton ]]; then
+      VKD3D_DIR=$HERE/vkd3d-proton-strix-halo
+    fi
+  fi
+  # shellcheck disable=SC2034 # The sourcing launcher consumes these globals.
+  OPT_FRAME_RATE=${FRAME_RATE:-}
+  # shellcheck disable=SC2034
+  OPT_STREAM_BUDGET=$STREAM_BUDGET
+}
+larp_print_options() {
+  local variable
+  printf 'Configuration: INI defaults < environment < command-line arguments\n'
+  printf 'GAME_DIR=%s\nPROTON=%s\nCONSOLE=%s\nFRAME_RATE=%s\nSTREAM_BUDGET=%s\nGAMEMODE=%s\nMANGOHUD=%s\nVKD3D_DIR=%s\nLICENSES=%s\nOWNED_DURABLES=%s\n' "${GAME_DIR:-(auto)}" "${PROTON:-(auto)}" "$CONSOLE" "${FRAME_RATE:-(game settings)}" "$STREAM_BUDGET" "${GAMEMODE:-0}" "${MANGOHUD:-0}" "${VKD3D_DIR:-$HERE/vkd3d-proton}" "${LICENSES:-none}" "${OPT_OWNED_DURABLES:-none}"
+  while IFS= read -r variable; do
+    [[ -n $variable ]] || continue
+    case "$variable" in GAME_DIR|PROTON|CONSOLE|FRAME_RATE|STREAM_BUDGET|GAMEMODE|MANGOHUD|VKD3D_DIR|LICENSES|OWNED_DURABLES) continue;; esac
+    printf '%s=%s\n' "$variable" "${!variable-}"
+  done < <(printf '%s\n' "${!LARP_CONFIG_KEYS[@]}" | sort)
+}
+larp_runtime_wrappers() {
+  RUNTIME_WRAPPERS=()
+  if [[ ${GAMEMODE:-0} == 1 ]]; then
+    command -v gamemoderun >/dev/null || { larp_option_error 'gamemode=1 requires gamemoderun'; return 1; }
+    RUNTIME_WRAPPERS+=(gamemoderun)
+  fi
+  if [[ ${MANGOHUD:-0} == 1 ]]; then
+    command -v mangohud >/dev/null || { larp_option_error 'mangohud=1 requires mangohud'; return 1; }
+    RUNTIME_WRAPPERS+=(mangohud)
+  fi
+}

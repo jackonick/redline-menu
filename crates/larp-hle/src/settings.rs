@@ -1,0 +1,1265 @@
+//! The layer's settings for the title (`larp_game::settings`): the
+//! settings file beside the saves, the values it gives put into the
+//! title's settings blocks at the title's own points, and the menu over
+//! the game that changes them (F10, [`input`]).
+//!
+//! How a value reaches the title: at the entry of every
+//! `frame_settings_mgr_apply` ([`applying`]), the block the title is about
+//! to make current gets every value of ours, so the boot apply has them
+//! before anything reads them. What this run puts in is fixed at the start
+//! for an option that takes effect at the next start. An option that takes
+//! effect while the title runs is changed the way the title's menu pages
+//! change a setting: at the entry of the condition of the settings
+//! manager's update ([`asking`]), which the title asks every frame, a copy
+//! of the current block with the new value goes to the manager's set. The set keeps it as
+//! pending, which the update then commits through the apply, or, for a
+//! field of the title's restart list, as restart-pending with a frame
+//! reset asked for, which the render thread commits at its next frame
+//! boundary before it makes the renderer's resources again
+//! (`larp_game::settings::When::Reset`).
+
+mod file;
+mod menu;
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use larp_game::hooks::SettingsManager;
+use larp_game::settings::{
+    AUTO_OUTPUT_SIZE, BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, is_stock_output_size,
+    parse_output_size, size, size_of, ui_overlay_size, validate_output_size,
+};
+
+pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+
+/// An option's value: one of its choices, or `None`, the title's own (the
+/// layer's, for one of the layer's options).
+type Pick = Option<usize>;
+
+struct Opt {
+    def: &'static Setting,
+    /// The file's value (an index into `def.choices`).
+    wanted: Pick,
+    /// A valid value from `settings.ini` not listed in `def.choices` (such as
+    /// a custom `WxH` resolution or arbitrary `fov_scale`), kept verbatim.
+    custom_wanted: Option<(String, f64)>,
+    /// What this run puts into the title: the file's value at the start for
+    /// an option that takes effect at the next start, the last one given to
+    /// the title for one that takes effect at once.
+    running: Pick,
+    /// The custom value active for this run (mirrors `custom_wanted` at start,
+    /// or updated live for `When::Now` options).
+    custom_running: Option<(String, f64)>,
+    /// A change of an option that takes effect at once, waiting for the
+    /// manager's next update.
+    queued: Option<Pick>,
+    /// The title's own value as its blocks carry it where ours is not in
+    /// them (read at its first apply for every option).
+    title: Option<f64>,
+    /// The environment's value, when a variable fixes the option: its text
+    /// and the number.
+    env: Option<(String, f64)>,
+}
+
+impl Opt {
+    /// The number this run writes, if any.
+    fn written(&self) -> Option<f64> {
+        self.env
+            .as_ref()
+            .map(|e| e.1)
+            .or_else(|| self.custom_running.as_ref().map(|c| c.1))
+            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+    }
+
+    /// When a change takes effect in this run. One of the layer's own
+    /// options does not go through the title's settings manager.
+    fn when(&self, live: bool) -> When {
+        match self.def.when {
+            When::Now | When::Reset if !live && self.def.target.in_block() => {
+                When::Start("no hook of the condition of the settings manager's update")
+            }
+            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
+                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+            }
+            w => w,
+        }
+    }
+
+    fn text(&self, pick: Pick) -> String {
+        match pick {
+            Some(i) => self.def.choices[i].text.to_owned(),
+            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None => match self.title {
+                Some(v) => format!("title ({})", self.number(v)),
+                None => "title".to_owned(),
+            },
+        }
+    }
+
+    /// The file's configured value as text (including a custom un-listed value).
+    fn wanted_text(&self) -> String {
+        if let Some((text, _)) = &self.custom_wanted {
+            return text.clone();
+        }
+        self.text(self.wanted)
+    }
+
+    /// This run's active value as text (including a custom un-listed value).
+    fn running_text(&self) -> String {
+        if let Some((text, _)) = &self.custom_running {
+            return text.clone();
+        }
+        self.text(self.running)
+    }
+
+    /// Whether the desired value differs from what this run is using.
+    fn differs_from_running(&self) -> bool {
+        self.wanted != self.running
+            || self.custom_wanted.as_ref().map(|c| c.0.as_str())
+                != self.custom_running.as_ref().map(|c| c.0.as_str())
+    }
+
+    /// A number as its choice's text if one has it.
+    fn number(&self, v: f64) -> String {
+        if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
+            return c.text.to_owned();
+        }
+        if let Target::OutputSize { .. } = self.def.target {
+            let (w, h) = size_of(v);
+            return format!("{w}x{h}");
+        }
+        let t = format!("{v:.3}");
+        t.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+struct State {
+    path: PathBuf,
+    file: file::File,
+    opts: Vec<Opt>,
+    menu: menu::Menu,
+    /// The title's settings manager as the hooks found it, and whether its
+    /// update is hooked (changes at once).
+    manager: Option<&'static SettingsManager>,
+    live: bool,
+    /// The title's first apply was seen.
+    applied: bool,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// A change waits for the manager's update: the one thing the update's
+/// hook reads while none does.
+static QUEUED: AtomicBool = AtomicBool::new(false);
+/// Whether the F10 settings overlay is currently open (lock-free read for
+/// window proc and mouse look/capture threads).
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// True while the F10 overlay is open OR swallowing held inputs right after closing.
+static MENU_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+/// The concrete output resolution requested by the user (after resolving
+/// `auto`), packed as `(width << 32) | height`, or `0` if left to the title.
+static REQUESTED_OUTPUT: AtomicU64 = AtomicU64::new(0);
+/// The live camera FOV multiplier (`f32::to_bits`), defaulting to `1.0`.
+static FOV_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+/// Whether the F10 settings overlay is currently open.
+pub fn menu_open() -> bool {
+    MENU_OPEN.load(Ordering::Relaxed)
+}
+
+/// Whether the F10 overlay is currently open or swallowing post-close inputs.
+pub fn menu_suppressed() -> bool {
+    MENU_SUPPRESSED.load(Ordering::Relaxed)
+}
+
+/// The concrete output resolution requested by the user (after resolving
+/// `auto`), or `None` if left to the title's own setting.
+pub fn requested_output() -> Option<(u32, u32)> {
+    let packed = REQUESTED_OUTPUT.load(Ordering::Relaxed);
+    (packed != 0).then_some(((packed >> 32) as u32, packed as u32))
+}
+
+/// The output resolution made current by the title's first settings apply,
+/// or `None` before the first apply has run.
+pub fn run_output() -> Option<(u32, u32)> {
+    let (w, h) = *RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// The live camera FOV multiplier (`1.0` = title default).
+pub fn fov_scale() -> f32 {
+    f32::from_bits(FOV_SCALE.load(Ordering::Relaxed))
+}
+
+fn set_fov_scale(scale: f32) {
+    let clamped = if scale.is_finite() { scale.clamp(0.5, 2.0) } else { 1.0 };
+    FOV_SCALE.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Width and height of the primary desktop monitor in physical pixels.
+/// Switches the thread temporarily to per-monitor DPI awareness v2 so
+/// desktop scaling (125%, 150%, ...) does not report logical coordinates.
+fn primary_monitor_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    const PER_MONITOR_V2: isize = -4;
+    // SAFETY: Win32 read-only queries; the thread's DPI context is restored
+    // immediately after reading the monitor rect.
+    unsafe {
+        let prev_dpi = SetThreadDpiAwarenessContext(PER_MONITOR_V2);
+        let result = (|| {
+            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if monitor.is_null() {
+                return None;
+            }
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
+            let w = u32::try_from(info.rcMonitor.right - info.rcMonitor.left).ok()?;
+            let h = u32::try_from(info.rcMonitor.bottom - info.rcMonitor.top).ok()?;
+            (w > 0 && h > 0).then_some((w, h))
+        })();
+        if prev_dpi != 0 {
+            SetThreadDpiAwarenessContext(prev_dpi);
+        }
+        result
+    }
+}
+
+fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The choice of `s` whose text is `value` (any case) or whose number it
+/// is; `Some(None)` for `default`, `None` if it is neither.
+fn parse(s: &Setting, value: &str) -> Option<Pick> {
+    if value.eq_ignore_ascii_case("default") {
+        return Some(None);
+    }
+    if let Some(i) = s
+        .choices
+        .iter()
+        .position(|c| c.text.eq_ignore_ascii_case(value))
+    {
+        return Some(Some(i));
+    }
+    let n = value.parse::<f64>().ok()?;
+    s.choices
+        .iter()
+        .position(|c| (c.value - n).abs() < 1e-4)
+        .map(Some)
+}
+
+/// The environment's value for `s`, if a variable fixes it.
+fn env(s: &Setting) -> Option<(String, f64)> {
+    let var = s.env?;
+    let text = std::env::var(var).ok()?;
+    let value = match s.target {
+        Target::UpscalerScale => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::Field { .. } => text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|r| (1..=1000).contains(r))
+            .map(f64::from),
+        // One of the option's own values, by its text, or its number; off
+        // also leaves the title's upscaler unhooked
+        // (`larp_gpu::dlss::wanted`).
+        Target::Upscaler | Target::FrameGenerator => match text.trim() {
+            "0" if s.target == Target::Upscaler => Some(0.0),
+            "1" => Some(1.0),
+            "2" => Some(2.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // A strength from 0 to 1, or off.
+        Target::Sharpening => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+        },
+        // One of the option's own values, by its text.
+        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // The same, or the variable's numbers: 0 none, 1 or 2 one picture
+        // to each frame, 3 two, 4 three.
+        Target::FrameGeneration => match text.trim() {
+            "0" => Some(0.0),
+            "1" | "2" => Some(1.0),
+            "3" => Some(2.0),
+            "4" => Some(3.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // `auto` (primary monitor) or any validated `WxH` size (`3440x1440`, `2560x1440`).
+        Target::OutputSize { .. } => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                Some(AUTO_OUTPUT_SIZE)
+            } else {
+                parse_output_size(trimmed).map(|(w, h)| size(w, h))
+            }
+        }
+        // Camera FOV multiplier (`0.5` to `2.0`).
+        Target::FovScale => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.5..=2.0).contains(v)),
+        // A gain in dB.
+        Target::SpeakerGain => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        // auto, on or off, or the launcher's words for them.
+        Target::HdrMode => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => Some(0.0),
+            "1" | "on" | "true" => Some(1.0),
+            "2" | "auto" | "" => Some(2.0),
+            _ => None,
+        },
+        Target::HdrTonemapper => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "title" | "native" | "off" | "none" => Some(0.0),
+            "1" | "psychov" | "psycho" => Some(1.0),
+            _ => None,
+        },
+        // Any number of nits in the option's range, not only its choices.
+        Target::HdrPeak => text.trim().parse::<f64>().ok().filter(|v| (100.0..=10000.0).contains(v)),
+        Target::HdrPaperWhite => text.trim().parse::<f64>().ok().filter(|v| (80.0..=1000.0).contains(v)),
+        // The levels down, 0 to 2, or one of the option's own values.
+        Target::TextureDetail => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            "2" => Some(2.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::MouseSensitivity => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0001..=0.05).contains(v)),
+        Target::MouseInvertY => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => Some(0.0),
+            "1" | "on" | "true" => Some(1.0),
+            _ => None,
+        },
+        Target::WheelSensitivity => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0005..=0.1).contains(v)),
+        Target::VehicleAutoCentre => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(0.0),
+            "0" | "off" | "false" => Some(1.0),
+            "1" | "on" | "true" => Some(2.0),
+            _ => None,
+        },
+        Target::Prompts => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(0.0),
+            "xbox" | "xb" | "off" | "0" => Some(1.0),
+            "playstation" | "ps" | "ps4" | "ps5" | "dualsense" => Some(2.0),
+            "keys" | "kbm" | "keyboard" | "pc" => Some(3.0),
+            _ => None,
+        },
+        // These have no environment variable of their own; `load` seeds
+        // them from the launcher's owned-durables list (`licenses` in
+        // `options.ini`).
+        Target::DlcUltimateEdition | Target::DlcViceCityPack => None,
+    };
+    match value {
+        Some(v) => Some((text.trim().to_owned(), v)),
+        None => {
+            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
+            None
+        }
+    }
+}
+
+/// Gives the layer the value of one of its own options that takes effect
+/// while the title runs (`None`: its default); nothing for the others.
+fn ours(target: Target, value: Option<f64>) {
+    use larp_gpu::reflex::{self, Mode};
+    match target {
+        Target::Reflex => reflex::set(match value {
+            Some(0.0) => Mode::Off,
+            Some(2.0) => Mode::Boost,
+            _ => Mode::On,
+        }),
+        Target::FrameGeneration => {
+            larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+        }
+        Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
+        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::SpeakerGain => larp_loader::haptics::ask_speaker_gain(value.map(|v| v as f32)),
+        Target::HdrMode => larp_gpu::hdr::ask_mode(value.map(|v| v as u32)),
+        Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => {
+            match target {
+                Target::HdrTonemapper => larp_gpu::hdr::ask_tonemapper(value.map(|v| v as u32)),
+                Target::HdrPeak => larp_gpu::hdr::ask_peak(value),
+                _ => larp_gpu::hdr::ask_paper_white(value),
+            }
+            // The peak the title tonemaps for follows, through its settings
+            // manager ([`asking`]).
+            QUEUED.store(true, Ordering::Release);
+        }
+        Target::MouseSensitivity => {
+            crate::modules::gameinput::mouse::set_sensitivity(value.unwrap_or(0.0015) as f32);
+        }
+        Target::MouseInvertY => {
+            crate::modules::gameinput::mouse::set_invert_y(value.unwrap_or(0.0) != 0.0);
+        }
+        Target::WheelSensitivity => {
+            crate::modules::gameinput::radial::set_sensitivity(value.unwrap_or(0.008) as f32);
+        }
+        Target::VehicleAutoCentre => {
+            use crate::modules::gameinput::mouse::{AutoCentre, set_auto_centre};
+            set_auto_centre(match value.map(|v| v.round() as u32) {
+                Some(1) => AutoCentre::Off,
+                Some(2) => AutoCentre::On,
+                _ => AutoCentre::Auto,
+            });
+        }
+        Target::Prompts => {
+            use crate::modules::prompts::{Choice, set_choice};
+            set_choice(match value.map(|v| v.round() as u32) {
+                Some(1) => Choice::Xbox,
+                Some(2) => Choice::PlayStation,
+                Some(3) => Choice::Keys,
+                _ => Choice::Auto,
+            });
+        }
+        Target::DlcUltimateEdition => crate::modules::xstore::set_dlc(
+            crate::modules::xstore::Dlc::UltimateEdition,
+            value.map(|v| v != 0.0),
+        ),
+        Target::DlcViceCityPack => crate::modules::xstore::set_dlc(
+            crate::modules::xstore::Dlc::ViceCityPack,
+            value.map(|v| v != 0.0),
+        ),
+        Target::FovScale => set_fov_scale(value.unwrap_or(1.0) as f32),
+        Target::Field { .. } | Target::OutputSize { .. } => {}
+    }
+}
+
+/// How one of the layer's own options stands, where it can say: a line
+/// for the menu, empty with nothing to say.
+fn ours_status(target: Target) -> String {
+    match target {
+        Target::Reflex => larp_gpu::reflex::status(),
+        Target::FrameGeneration => larp_gpu::dlssfg::status(),
+        Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::SpeakerGain => larp_loader::haptics::speaker_status(),
+        Target::HdrMode | Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => larp_gpu::hdr::status(),
+        Target::Prompts => crate::modules::prompts::status(),
+        Target::DlcUltimateEdition => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::UltimateEdition),
+        Target::DlcViceCityPack => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::ViceCityPack),
+        Target::MouseSensitivity
+        | Target::MouseInvertY
+        | Target::WheelSensitivity
+        | Target::VehicleAutoCentre
+        | Target::FovScale
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
+    }
+}
+
+/// Writes the file's text, through a new file put in its place.
+fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    let new = path.with_extension("ini.new");
+    std::fs::write(&new, text)?;
+    std::fs::rename(&new, path)
+}
+
+/// Reads the settings file at `path`, writing it with its defaults first
+/// if there is none, and says in the log what it changes. Call before the
+/// title runs.
+pub fn load(path: PathBuf) {
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let text = file::default_text();
+            match save(&path, &text) {
+                Ok(()) => println!(
+                    "settings       {} written with its defaults",
+                    path.display()
+                ),
+                Err(e) => tracing::warn!(
+                    "settings: {} not written ({e}), the defaults are used",
+                    path.display()
+                ),
+            }
+            text
+        }
+        Err(e) => {
+            tracing::warn!(
+                "settings: {} not read ({e}), the defaults are used",
+                path.display()
+            );
+            String::new()
+        }
+    };
+    let file = file::File::parse(&text);
+    let mut opts: Vec<Opt> = SETTINGS
+        .iter()
+        .map(|def| Opt {
+            def,
+            wanted: None,
+            custom_wanted: None,
+            running: None,
+            custom_running: None,
+            queued: None,
+            title: None,
+            env: env(def),
+        })
+        .collect();
+    for line in file.strays() {
+        tracing::warn!(
+            "settings: {} line {line}: not a `key = value` line, ignored",
+            path.display()
+        );
+    }
+    for e in file.entries() {
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+            tracing::warn!(
+                "settings: {} line {}: unknown key `{}`, ignored",
+                path.display(),
+                e.line,
+                e.key
+            );
+            continue;
+        };
+        match parse(o.def, e.value) {
+            Some(pick) => {
+                o.wanted = pick;
+                o.custom_wanted = None;
+            }
+            None => match o.def.target {
+                Target::OutputSize { .. } if let Some((w, h)) = parse_output_size(e.value) => {
+                    o.wanted = None;
+                    o.custom_wanted = Some((format!("{w}x{h}"), size(w, h)));
+                }
+                Target::FovScale
+                    if let Some(v) = e
+                        .value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.5..=2.0).contains(v)) =>
+                {
+                    o.wanted = None;
+                    o.custom_wanted = Some((e.value.to_owned(), v));
+                }
+                _ => tracing::warn!(
+                    "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
+                    path.display(),
+                    e.line,
+                    e.value,
+                    e.key,
+                    file::values(o.def)
+                ),
+            },
+        }
+    }
+    for o in &mut opts {
+        // A DLC entry at `default` stays `None` here, so xstore follows the
+        // launcher's allowlist (`options.ini` `licenses`/`owned_durables`)
+        // and an `on` chosen from the menu is still written to the file.
+        o.running = o.wanted;
+        o.custom_running = o.custom_wanted.clone();
+        if matches!(o.def.target, Target::OutputSize { .. }) {
+            // Resolve `auto` once at startup so `0x0` is never written into the
+            // title's settings block.
+            if o.env.as_ref().is_some_and(|e| e.1 == AUTO_OUTPUT_SIZE) {
+                match primary_monitor_size() {
+                    Some((mw, mh)) if validate_output_size(mw, mh).is_some() => {
+                        o.env = Some((format!("auto ({mw}x{mh})"), size(mw, mh)));
+                    }
+                    Some((mw, mh)) => {
+                        tracing::warn!(
+                            "resolution: {}=auto detected primary monitor {mw}x{mh}, outside supported range (640..=4096 x 360..=2160, 4:3..=32:9, even, <= 3840x2160 pixels); not used",
+                            o.def.env.unwrap_or("LARP_RESOLUTION")
+                        );
+                        o.env = None;
+                    }
+                    None => {
+                        tracing::warn!(
+                            "resolution: {}=auto could not query primary monitor size; not used",
+                            o.def.env.unwrap_or("LARP_RESOLUTION")
+                        );
+                        o.env = None;
+                    }
+                }
+            }
+            if o.env.is_none()
+                && o.custom_running.is_none()
+                && o.running.is_some_and(|i| o.def.choices[i].value == AUTO_OUTPUT_SIZE)
+            {
+                match primary_monitor_size() {
+                    Some((mw, mh)) if validate_output_size(mw, mh).is_some() => {
+                        o.custom_running = Some((format!("auto ({mw}x{mh})"), size(mw, mh)));
+                    }
+                    Some((mw, mh)) => {
+                        tracing::warn!(
+                            "resolution: resolution = auto detected primary monitor {mw}x{mh}, outside supported range (640..=4096 x 360..=2160, 4:3..=32:9, even, <= 3840x2160 pixels); leaving the title's own setting"
+                        );
+                        o.running = None;
+                    }
+                    None => {
+                        tracing::warn!(
+                            "resolution: resolution = auto could not query primary monitor size; leaving the title's own setting"
+                        );
+                        o.running = None;
+                    }
+                }
+            }
+            if let Some(v) = o.written() {
+                let (w, h) = size_of(v);
+                if w > 0 && h > 0 {
+                    REQUESTED_OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
+                    if !is_stock_output_size(w, h) {
+                        larp_gpu::dxgi::set_custom_output(w, h);
+                    }
+                }
+            }
+        }
+        // A 40 fps cap paces only on a 120 Hz mode (three 8.333 ms intervals);
+        // the mode is reported once, so a cap changed to 40 later in the run
+        // paces right from the next start.
+        if o.def.key == "frame_rate" && o.written().is_some_and(|v| (v - 40.0).abs() < 0.5) {
+            larp_gpu::dxgi::set_report_120hz(true);
+        }
+        ours(o.def.target, o.written());
+    }
+    let set: Vec<String> = opts
+        .iter()
+        .filter(|o| o.wanted.is_some() || o.custom_wanted.is_some())
+        .map(|o| format!("{}={}", o.def.key, o.wanted_text()))
+        .collect();
+    let fixed: Vec<String> = opts
+        .iter()
+        .filter_map(|o| {
+            o.env
+                .as_ref()
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+        })
+        .collect();
+    println!(
+        "settings       {}: {}{}",
+        path.display(),
+        if set.is_empty() {
+            "every option at default (the title's own values)".to_owned()
+        } else {
+            format!(
+                "{} of {} options set: {}",
+                set.len(),
+                opts.len(),
+                set.join(", ")
+            )
+        },
+        if fixed.is_empty() {
+            String::new()
+        } else {
+            format!("; fixed by the environment: {}", fixed.join(", "))
+        }
+    );
+    for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        let given = match (&o.env, &o.custom_running, o.running) {
+            (Some((text, v)), _, _) => {
+                let size_text = o.number(*v);
+                if text == &size_text {
+                    format!("{size_text} from {}", o.def.env.unwrap_or_default())
+                } else {
+                    format!("{text} from {}", o.def.env.unwrap_or_default())
+                }
+            }
+            (None, Some((text, _)), _) => format!("{text} from {}", path.display()),
+            (None, None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            (None, None, None) => "the title's own, its saved setting".to_owned(),
+        };
+        println!("resolution     the title's output size this run: {given}");
+    }
+    *state() = Some(State {
+        path,
+        file,
+        opts,
+        menu: menu::Menu::default(),
+        manager: None,
+        live: false,
+        applied: false,
+    });
+}
+
+/// The title's settings manager is hooked: its apply always, its update's
+/// condition if `live` (else every change waits for the next start).
+pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    if let Some(s) = state().as_mut() {
+        s.manager = Some(manager);
+        s.live = live;
+    }
+    #[cfg(feature = "diagnostics")]
+    if live {
+        let _ = count::TABLE.set(manager);
+        larp_gpu::on_report(count::report);
+    }
+}
+
+/// Diagnostics: what the hooks of the manager's update and of its condition
+/// saw since the last report, so a run's log says whether a change made in
+/// the menu was given, held by a flag of the manager ([`asking`] gives
+/// nothing while either is set), and committed by an update.
+#[cfg(feature = "diagnostics")]
+mod count {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use larp_game::hooks::SettingsManager;
+
+    /// The manager's offsets, read at every entry without the state's lock.
+    pub(super) static TABLE: OnceLock<&'static SettingsManager> = OnceLock::new();
+    /// Updates entered, and times the update's condition was asked.
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    /// Of them, with the pending flag set and with the restart flag set at
+    /// entry, whether or not a change of ours waited.
+    static PENDING: AtomicU64 = AtomicU64::new(0);
+    static RESTART: AtomicU64 = AtomicU64::new(0);
+    /// Of them, with a change of ours waiting, and of those held by a flag.
+    static WAITING: AtomicU64 = AtomicU64::new(0);
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    /// Sets of ours given, and of those the title took as no change.
+    static GIVEN: AtomicU64 = AtomicU64::new(0);
+    static UNCHANGED: AtomicU64 = AtomicU64::new(0);
+
+    /// At the update's entry.
+    ///
+    /// # Safety
+    /// As [`super::updating`].
+    pub(super) unsafe fn entered(manager: usize) {
+        CALLS.fetch_add(1, Relaxed);
+        let Some(m) = TABLE.get() else { return };
+        // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+        let (pending, restart) = unsafe {
+            (
+                ((manager + m.pending_flag_at) as *const u8).read() != 0,
+                ((manager + m.restart_flag_at) as *const u8).read() != 0,
+            )
+        };
+        PENDING.fetch_add(u64::from(pending), Relaxed);
+        RESTART.fetch_add(u64::from(restart), Relaxed);
+    }
+
+    pub(super) fn asked() {
+        ASKED.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn waiting() {
+        WAITING.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn held() {
+        HELD.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn given(changed: bool) {
+        GIVEN.fetch_add(1, Relaxed);
+        UNCHANGED.fetch_add(u64::from(!changed), Relaxed);
+    }
+
+    /// The report's line: when the update ran or a change of ours waits.
+    pub(super) fn report() {
+        let take = |c: &AtomicU64| c.swap(0, Relaxed);
+        let (calls, asked) = (take(&CALLS), take(&ASKED));
+        let (pending, restart) = (take(&PENDING), take(&RESTART));
+        let (waiting, held) = (take(&WAITING), take(&HELD));
+        let (given, unchanged) = (take(&GIVEN), take(&UNCHANGED));
+        let queued = super::QUEUED.load(Relaxed);
+        if calls == 0 && given == 0 && !queued {
+            return;
+        }
+        tracing::debug!(
+            "settings manager's update since the last report: {calls} calls, at entry the pending flag set in \
+             {pending} and the restart flag in {restart}; its condition asked {asked} times, {waiting} with a \
+             change of ours waiting, {held} of them held by a flag; {given} sets given ({unchanged} taken as no \
+             change); a change of ours waiting now: {}",
+            if queued { "yes" } else { "no" }
+        );
+    }
+}
+
+/// Reads a field of a settings block.
+///
+/// # Safety
+/// `block` must be a settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn read(block: *const u8, at: usize, kind: Kind) -> f64 {
+    // SAFETY: inside the block, by the caller and the table.
+    unsafe {
+        let p = block.add(at);
+        match kind {
+            Kind::Bool => f64::from(p.read()),
+            Kind::U32 => f64::from(p.cast::<u32>().read_unaligned()),
+            Kind::I32 => f64::from(p.cast::<i32>().read_unaligned()),
+            Kind::F32 => f64::from(p.cast::<f32>().read_unaligned()),
+        }
+    }
+}
+
+/// Writes a field of a settings block.
+///
+/// # Safety
+/// As [`read`], and the block writable.
+unsafe fn write(block: *mut u8, at: usize, kind: Kind, v: f64) {
+    // SAFETY: inside the block, by the caller and the table.
+    unsafe {
+        let p = block.add(at);
+        match kind {
+            Kind::Bool => p.write(u8::from(v != 0.0)),
+            Kind::U32 => p.cast::<u32>().write_unaligned(v as u32),
+            Kind::I32 => p.cast::<i32>().write_unaligned(v as i32),
+            Kind::F32 => p.cast::<f32>().write_unaligned(v as f32),
+        }
+    }
+}
+
+/// The value an option has in a settings block; `None` for one of the
+/// layer's own options.
+///
+/// # Safety
+/// As [`read`].
+unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+    // SAFETY: the caller's block; the offsets lie inside it (the table).
+    unsafe {
+        match target {
+            Target::Field { at, kind } => Some(read(block, at, kind)),
+            Target::OutputSize { width_at, height_at } => Some(size(
+                read(block, width_at, Kind::U32) as u32,
+                read(block, height_at, Kind::U32) as u32,
+            )),
+            Target::UpscalerScale
+            | Target::Reflex
+            | Target::Upscaler
+            | Target::Sharpening
+            | Target::FrameGeneration
+            | Target::FrameGenerator
+            | Target::TextureDetail
+            | Target::SpeakerGain
+            | Target::HdrMode
+            | Target::HdrTonemapper
+            | Target::HdrPeak
+            | Target::HdrPaperWhite
+            | Target::MouseSensitivity
+            | Target::MouseInvertY
+            | Target::WheelSensitivity
+            | Target::VehicleAutoCentre
+            | Target::Prompts
+            | Target::DlcUltimateEdition
+            | Target::DlcViceCityPack
+            | Target::FovScale => None,
+        }
+    }
+}
+
+/// Puts an option's value into a settings block; nothing for one of the
+/// layer's own options.
+///
+/// # Safety
+/// As [`write`].
+unsafe fn put(block: *mut u8, target: Target, v: f64) {
+    // SAFETY: the caller's block; the offsets lie inside it (the table).
+    unsafe {
+        match target {
+            Target::Field { at, kind } => write(block, at, kind, v),
+            Target::OutputSize { width_at, height_at } => {
+                let (w, h) = size_of(v);
+                write(block, width_at, Kind::U32, f64::from(w));
+                write(block, height_at, Kind::U32, f64::from(h));
+            }
+            Target::UpscalerScale
+            | Target::Reflex
+            | Target::Upscaler
+            | Target::Sharpening
+            | Target::FrameGeneration
+            | Target::FrameGenerator
+            | Target::TextureDetail
+            | Target::SpeakerGain
+            | Target::HdrMode
+            | Target::HdrTonemapper
+            | Target::HdrPeak
+            | Target::HdrPaperWhite
+            | Target::MouseSensitivity
+            | Target::MouseInvertY
+            | Target::WheelSensitivity
+            | Target::VehicleAutoCentre
+            | Target::Prompts
+            | Target::DlcUltimateEdition
+            | Target::DlcViceCityPack
+            | Target::FovScale => {}
+        }
+    }
+}
+
+/// The title's own HDR settings in the graphics part of a block, in the
+/// order of its settings descriptors (title+0x6C356B3 on, 44 bytes each:
+/// hdr, hdrIntensity, hdrPeakBrightnessUIDefaultNits,
+/// hdrPeakBrightnessGameDefaultNits, hdrPeakBrightnessManuallyChanged,
+/// hdrPeakBrightness, hdrBlackLevels, hdrFilmicMode, then gamma, whose place
+/// is known, 0x490): placed by that order and the fields' sizes, and checked
+/// against the values a block holds ([`hdr_fields_check`]: at the title's
+/// applies until one holds them) before any is written.
+const HDR_FIELDS_AT: usize = 0x470;
+const HDR_MANUAL_AT: usize = 0x480;
+const HDR_PEAK_AT: usize = 0x484;
+
+/// A block's HDR fields were seen to lie where [`HDR_FIELDS_AT`] says.
+static HDR_FIELDS: AtomicBool = AtomicBool::new(false);
+/// The title peak in the block the title last applied, in nits, where the
+/// layer put it (0: none yet). Noted at the apply, not when a change is
+/// handed to the manager: the manager may not take that one.
+static TITLE_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Frames in a row the manager took no change for a peak it does not hold:
+/// it is given again at the next frame, this many times at most.
+static PEAK_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const PEAK_TRIES: u32 = 120;
+
+/// Reads the title's HDR settings in `block` and says whether they look
+/// like them: two flags (0 or 1), an intensity and black level from 0 to
+/// 100, three luminances from 100 to 10,000 nits. Logs them where they do,
+/// and with `say` where they do not.
+///
+/// # Safety
+/// As [`read`].
+unsafe fn hdr_fields_check(block: *const u8, say: bool) -> bool {
+    // SAFETY: the caller's block; the offsets lie inside it.
+    let v: Vec<u32> = (0..8).map(|i| unsafe { read(block, HDR_FIELDS_AT + 4 * i, Kind::U32) } as u32).collect();
+    let flag = |x: u32| x & 0xFF <= 1;
+    let percent = |x: u32| x <= 100;
+    let nits = |x: u32| (100..=10000).contains(&x);
+    let ok = flag(v[0]) && percent(v[1]) && nits(v[2]) && nits(v[3]) && flag(v[4]) && nits(v[5]) && percent(v[6]) && flag(v[7]);
+    if !ok && !say {
+        return false;
+    }
+    println!(
+        "settings       the title's HDR settings: hdr {}, intensity {}, peak defaults {} (interface) {} (game), \
+         set by hand {}, peak {}, black levels {}, filmic {}{}",
+        v[0] & 0xFF,
+        v[1],
+        v[2],
+        v[3],
+        v[4] & 0xFF,
+        v[5],
+        v[6],
+        v[7] & 0xFF,
+        if ok { "" } else { " (not as expected: the layer does not write them)" }
+    );
+    ok
+}
+
+/// Puts the peak the layer wants the title to tonemap for into `block`, as
+/// a peak set by hand, under HDR output; the peak, if it was put.
+///
+/// # Safety
+/// As [`write`].
+unsafe fn put_title_peak(block: *mut u8) -> Option<u32> {
+    if !HDR_FIELDS.load(Ordering::Relaxed) || !larp_gpu::hdr::active() {
+        return None;
+    }
+    let peak = larp_gpu::hdr::title_peak().round() as u32;
+    // SAFETY: the caller's.
+    unsafe {
+        write(block, HDR_MANUAL_AT, Kind::Bool, 1.0);
+        write(block, HDR_PEAK_AT, Kind::U32, f64::from(peak));
+    }
+    Some(peak)
+}
+
+/// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
+/// values into `block`, which the title is about to make current; the
+/// title's own values read from it first where ours are not in it.
+///
+/// # Safety
+/// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
+/// writable, and not read by another thread meanwhile.
+pub unsafe fn applying(block: *mut u8) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let first = !s.applied;
+    s.applied = true;
+    // Until a block holds them: one applied before the title has read its
+    // own settings may not (said for the first only).
+    // SAFETY: the caller's block.
+    if !HDR_FIELDS.load(Ordering::Relaxed) && unsafe { hdr_fields_check(block, first) } {
+        HDR_FIELDS.store(true, Ordering::Relaxed);
+    }
+    // SAFETY: the caller's block, writable.
+    let title_peak = unsafe { put_title_peak(block) };
+    if let Some(peak) = title_peak {
+        // This block is the one the title makes current.
+        TITLE_PEAK.store(peak, Ordering::Relaxed);
+        PEAK_REFUSED.store(0, Ordering::Relaxed);
+    }
+    let mut ours = Vec::new();
+    for o in &mut s.opts {
+        // SAFETY: the caller's block.
+        let Some(was) = (unsafe { get(block, o.def.target) }) else {
+            continue;
+        };
+        match o.written() {
+            None => o.title = Some(was),
+            Some(v) => {
+                if first {
+                    o.title = Some(was);
+                }
+                // SAFETY: as above, and writable (the caller).
+                unsafe { put(block, o.def.target, v) };
+                if first {
+                    ours.push(format!(
+                        "{} {} (the title's {})",
+                        o.def.key,
+                        o.number(v),
+                        o.number(was)
+                    ));
+                }
+                if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
+                    println!(
+                        "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
+                    );
+                }
+            }
+        }
+    }
+    // SAFETY: the caller's block, writable.
+    unsafe { ui_layout(block, first) };
+    if first && let Some(peak) = title_peak {
+        ours.push(format!("HDR peak brightness {peak} nits, set by hand (the layer's tonemapping)"));
+    }
+    if first {
+        println!(
+            "settings       the title's first settings apply: {}",
+            if ours.is_empty() {
+                "nothing of ours in it".to_owned()
+            } else {
+                format!("ours put in: {}", ours.join(", "))
+            }
+        );
+    }
+}
+
+/// The output size this run's first settings apply made current: the size
+/// the title makes its targets at, once (`(0, 0)` before it).
+static RUN_OUTPUT: Mutex<(u32, u32)> = Mutex::new((0, 0));
+
+/// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
+/// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
+/// of back buffers at that size, draws its interface into it and hands both
+/// planes over (`larp_gpu` planes / `hdr` composites each over the window).
+/// With an output below 4K it is on at an aspect-matched 2160p-proportional
+/// size (`ui_overlay_size`) so the UI stays crisp and unstretched across
+/// 16:9 and ultrawide outputs; at 4K it is off (a flag the title saved from
+/// a run at another size would otherwise stay on). The size is the run's,
+/// from its first apply: the title makes its back buffers once.
+///
+/// # Safety
+/// `block` must be the title's settings block, writable.
+unsafe fn ui_layout(block: *mut u8, first: bool) {
+    let Some((width_at, height_at)) = SETTINGS.iter().find_map(|d| match d.target {
+        Target::OutputSize { width_at, height_at } => Some((width_at, height_at)),
+        _ => None,
+    }) else {
+        return;
+    };
+    let mut run = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: inside the block (the table), by the caller.
+    unsafe {
+        if first {
+            *run = (read(block, width_at, Kind::U32) as u32, read(block, height_at, Kind::U32) as u32);
+            let target_desc = match ui_overlay_size(run.0, run.1) {
+                Some((uw, uh)) => format!("on, {uw}x{uh}"),
+                None => "off".to_owned(),
+            };
+            println!(
+                "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{} -> {target_desc}",
+                run.0,
+                run.1,
+                read(block, 0x638, Kind::Bool),
+                read(block, 0x63C, Kind::U32),
+                read(block, 0x640, Kind::U32)
+            );
+        }
+        if run.0 == 0 || run.1 == 0 {
+            return;
+        }
+        match ui_overlay_size(run.0, run.1) {
+            None => write(block, 0x638, Kind::Bool, 0.0),
+            Some((uw, uh)) => {
+                write(block, 0x638, Kind::Bool, 1.0);
+                write(block, 0x63C, Kind::U32, f64::from(uw));
+                write(block, 0x640, Kind::U32, f64::from(uh));
+            }
+        }
+    }
+}
+
+/// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
+/// build: counted.
+///
+/// # Safety
+/// `manager` must be the title's settings manager.
+#[cfg(feature = "diagnostics")]
+pub unsafe fn updating(manager: usize) {
+    // SAFETY: the caller's.
+    unsafe { count::entered(manager) };
+}
+
+/// At the entry of `frame_settings_mgr_needs_update(manager)`: a change
+/// waiting to take effect in this run goes to the manager's set in a copy
+/// of its current block, unless the manager holds a pending or a
+/// restart-pending block of its own (then at a later frame).
+///
+/// The place is the title's: the manager's update is a node of a job
+/// graph the title begins every frame, and this function is the node's
+/// condition. With the settings file idle and nothing pending it answers
+/// no and the update is not entered, which is every frame of the world;
+/// the update itself is no place to hand a change over. The condition is
+/// asked every frame, after the frame before's run of the graph was waited
+/// for and before this one's update can be queued, so the set races with
+/// no update, and its answer then has the pending flag the set raised:
+/// the update commits the change in the same frame. A change of the
+/// restart list needs no update (`larp_game::settings::When::Reset`).
+///
+/// # Safety
+/// `manager` must be the title's settings manager, at the entry of its
+/// update's condition.
+pub unsafe fn asking(manager: usize) {
+    #[cfg(feature = "diagnostics")]
+    count::asked();
+    if !QUEUED.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    count::waiting();
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(m) = s.manager else { return };
+    // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+    let busy = unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    };
+    if busy {
+        #[cfg(feature = "diagnostics")]
+        count::held();
+        return;
+    }
+    // Aligned as the title's own blocks; a copy the title only reads.
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    // SAFETY: the manager's current block, BLOCK_SIZE bytes; written only
+    // on this thread (by the apply).
+    unsafe {
+        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
+    };
+    let mut given = Vec::new();
+    for o in &mut s.opts {
+        let Some(pick) = o.queued.take() else {
+            continue;
+        };
+        o.running = pick;
+        if o.def.target.in_block()
+            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+        {
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            unsafe { put(block, o.def.target, v) };
+            given.push(format!("{}={}", o.def.key, o.number(v)));
+        }
+    }
+    // The peak the title tonemaps for, where the layer's HDR look changed it.
+    let mut peak_given = None;
+    if larp_gpu::hdr::active() && TITLE_PEAK.load(Ordering::Relaxed) != larp_gpu::hdr::title_peak().round() as u32 {
+        // Before the first change of ours, what the title holds is logged;
+        // and the current block may hold its HDR settings where the one
+        // first applied did not.
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        if TITLE_PEAK.load(Ordering::Relaxed) == 0 && unsafe { hdr_fields_check(block, true) } {
+            HDR_FIELDS.store(true, Ordering::Relaxed);
+        }
+        // SAFETY: as above.
+        if let Some(peak) = unsafe { put_title_peak(block) } {
+            peak_given = Some(peak);
+            given.push(format!("HDR peak brightness={peak}"));
+        }
+    }
+    QUEUED.store(false, Ordering::Release);
+    drop(guard);
+    if given.is_empty() {
+        return;
+    }
+    // A peak given again after the manager took no change ([`PEAK_REFUSED`]):
+    // not logged each time.
+    let again = given.len() == 1 && peak_given.is_some() && PEAK_REFUSED.load(Ordering::Relaxed) != 0;
+    // SAFETY: the manager's vtable and its set slot (the table); the set
+    // reads the copy (frame_settings_copy into its pending block) and does
+    // not keep it.
+    let changed = unsafe {
+        let vtable = *(manager as *const usize);
+        let set: extern "system" fn(usize, usize) -> u8 =
+            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
+        set(manager, block as usize)
+    };
+    #[cfg(feature = "diagnostics")]
+    count::given(changed & 1 != 0);
+    if let Some(peak) = peak_given
+        && changed & 1 == 0
+    {
+        // No apply follows. Its current block holds the peak already, or it
+        // refused the change: then the title still tonemaps for the old
+        // peak while the layer shows for the new one, and it is asked again.
+        // SAFETY: the manager's current block, BLOCK_SIZE bytes; read on
+        // the thread that writes it (the apply).
+        let held = unsafe {
+            let current = (manager + m.current_at) as *const u8;
+            read(current, HDR_MANUAL_AT, Kind::Bool) != 0.0 && read(current, HDR_PEAK_AT, Kind::U32) as u32 == peak
+        };
+        if held {
+            TITLE_PEAK.store(peak, Ordering::Relaxed);
+            PEAK_REFUSED.store(0, Ordering::Relaxed);
+        } else if PEAK_REFUSED.fetch_add(1, Ordering::Relaxed) < PEAK_TRIES {
+            QUEUED.store(true, Ordering::Release);
+        } else if PEAK_REFUSED.load(Ordering::Relaxed) == PEAK_TRIES + 1 {
+            tracing::warn!(
+                peak,
+                "settings: the title's settings manager does not take the HDR peak brightness; the title tonemaps for the peak it had (asked again at the next change of a setting)"
+            );
+        }
+    }
+    if again {
+        drop(copy);
+        return;
+    }
+    println!(
+        "settings       given at once to the title's settings manager ({}): {}{}",
+        thread(),
+        given.join(", "),
+        if changed & 1 != 0 {
+            ""
+        } else {
+            "; it took no change"
+        }
+    );
+    drop(copy);
+}
+
+/// The calling thread, for the log.
+fn thread() -> String {
+    // SAFETY: a plain query.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    format!("thread {id}")
+}
